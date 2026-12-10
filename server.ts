@@ -195,7 +195,7 @@ function parseRetryAfterMs(err: unknown): number {
   if (textRetryMatch) {
     return Math.max(1000, Math.ceil(parseFloat(textRetryMatch[1]) * 1000));
   }
-  return 20_000;
+  return 15_000;
 }
 
 function classifyGeminiError(err: unknown): {
@@ -214,10 +214,24 @@ function classifyGeminiError(err: unknown): {
     lower.includes("rate limit")
   ) {
     const retryAfterSeconds = Math.max(2, Math.ceil(parseRetryAfterMs(err) / 1000));
+    const isDailyLimit =
+      lower.includes("perday") ||
+      lower.includes("per day") ||
+      retryAfterSeconds > 90;
+
+    if (isDailyLimit) {
+      return {
+        status: 429,
+        code: "DAILY_QUOTA_EXCEEDED",
+        message:
+          "Gemini free-tier daily TTS quota is exhausted. Add a billed key in Settings > Secrets or try again after daily reset.",
+      };
+    }
+
     return {
       status: 429,
       code: "QUOTA_EXCEEDED",
-      message: `Free quota is cooling down. Auto-retrying in ${retryAfterSeconds}s…`,
+      message: `Gemini TTS rate limit reached. Please wait ${retryAfterSeconds}s and try again.`,
       retryAfterSeconds,
     };
   }
@@ -309,15 +323,6 @@ function setCachedSample(cacheKey: string, payload: { audioBase64: string; mimeT
   } catch {
     // Ignore disk cache write errors
   }
-}
-
-const ttsModelCooldownUntil: Record<string, number> = {
-  [TTS_MODEL]: 0,
-  [TTS_FALLBACK_MODEL]: 0,
-};
-
-function sleepMs(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 async function callSingleTtsModel(params: {
@@ -492,8 +497,8 @@ async function startServer() {
 
     const cleanVoice = baseVoice.trim();
     const cleanStyle = typeof style === "string" ? style.trim().slice(0, 500) : "";
-    const isShortSample = text.length <= 200;
-    const sampleCacheKey = isShortSample
+    const isCacheableShort = text.length <= 500;
+    const sampleCacheKey = isCacheableShort
       ? `${TTS_MODEL}|${cleanVoice}|${cleanStyle}|${text}`
       : "";
 
@@ -525,52 +530,40 @@ async function startServer() {
 
     try {
       const models = [TTS_MODEL, TTS_FALLBACK_MODEL];
-      const now = Date.now();
-      // Prefer whichever model is not currently in cooldown
-      const orderedModels = [...models].sort(
-        (a, b) => (ttsModelCooldownUntil[a] || 0) - (ttsModelCooldownUntil[b] || 0)
-      );
-
       let lastErr: unknown = null;
       let result: Awaited<ReturnType<typeof callSingleTtsModel>> | null = null;
 
-      // If all models are in cooldown, wait briefly server-side if <= 14s, otherwise return 429 with exact retryAfterSeconds
-      const soonestReadyAt = ttsModelCooldownUntil[orderedModels[0]] || 0;
-      const waitNeededMs = soonestReadyAt - now;
-      if (waitNeededMs > 0) {
-        if (waitNeededMs <= 14_000) {
-          await sleepMs(waitNeededMs + 250);
-          if (clientAborted) return;
-        } else {
-          const retryAfterSeconds = Math.ceil(waitNeededMs / 1000);
-          return res.status(429).json({
-            error: "QUOTA_EXCEEDED",
-            retryAfterSeconds,
-            message: `Free quota is cooling down. Auto-retrying in ${retryAfterSeconds}s…`,
-          });
-        }
-      }
-
-      for (const model of orderedModels) {
+      for (const model of models) {
         if (clientAborted) return;
-        if ((ttsModelCooldownUntil[model] || 0) > Date.now()) {
-          continue;
-        }
         try {
-          result = await callSingleTtsModel({
+          const attempt = await callSingleTtsModel({
             model,
             text,
             voiceName: cleanVoice,
             style: cleanStyle,
           });
-          ttsModelCooldownUntil[model] = 0;
-          break;
+          if (attempt.inlineData?.data) {
+            result = attempt;
+            break;
+          }
+          // Stop early if blocked by safety filters
+          if (
+            attempt.candidate?.finishReason &&
+            String(attempt.candidate.finishReason).includes("SAFETY")
+          ) {
+            result = attempt;
+            break;
+          }
+          // Try fallback model if primary returned empty audio
+          result = attempt;
         } catch (err) {
           lastErr = err;
           const mapped = classifyGeminiError(err);
-          if (mapped.code === "QUOTA_EXCEEDED") {
-            const cooldownMs = parseRetryAfterMs(err);
-            ttsModelCooldownUntil[model] = Date.now() + cooldownMs;
+          if (
+            mapped.code === "QUOTA_EXCEEDED" ||
+            mapped.code === "DAILY_QUOTA_EXCEEDED" ||
+            mapped.status >= 500
+          ) {
             continue;
           }
           throw err;
@@ -579,35 +572,19 @@ async function startServer() {
 
       if (clientAborted) return;
 
-      if (!result) {
+      if (!result?.inlineData?.data) {
         if (lastErr) {
           const mapped = classifyGeminiError(lastErr);
-          const nextReady = Math.min(
-            ttsModelCooldownUntil[TTS_MODEL] || Date.now() + 15_000,
-            ttsModelCooldownUntil[TTS_FALLBACK_MODEL] || Date.now() + 15_000
-          );
-          const retryAfterSeconds = Math.max(
-            2,
-            Math.ceil((nextReady - Date.now()) / 1000)
-          );
           return res.status(mapped.status).json({
             error: mapped.code,
-            retryAfterSeconds: mapped.code === "QUOTA_EXCEEDED" ? retryAfterSeconds : undefined,
-            message:
-              mapped.code === "QUOTA_EXCEEDED"
-                ? `Free quota is cooling down. Auto-retrying in ${retryAfterSeconds}s…`
-                : mapped.message,
+            retryAfterSeconds: mapped.retryAfterSeconds,
+            message: mapped.message,
           });
         }
-        return res.status(502).json({
-          error: "EMPTY_AUDIO",
-          message: "No audio data was returned for this chunk.",
-        });
-      }
-
-      const { candidate, inlineData } = result;
-      if (!inlineData?.data) {
-        if (candidate?.finishReason && String(candidate.finishReason).includes("SAFETY")) {
+        if (
+          result?.candidate?.finishReason &&
+          String(result.candidate.finishReason).includes("SAFETY")
+        ) {
           return res.status(422).json({
             error: "CONTENT_BLOCKED",
             message: "This text could not be voiced due to content filters.",
@@ -619,9 +596,11 @@ async function startServer() {
         });
       }
 
+      const audioBase64 = result.inlineData.data;
+
       const payload = {
-        audioBase64: inlineData.data,
-        mimeType: inlineData.mimeType || "audio/wav",
+        audioBase64,
+        mimeType: result.inlineData.mimeType || "audio/wav",
       };
 
       if (sampleCacheKey) {

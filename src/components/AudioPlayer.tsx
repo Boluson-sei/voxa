@@ -455,7 +455,7 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
 
       {isFallback && (
         <p className="mt-2.5 text-xs text-[var(--warning)]">
-          Browser preview only: click Regenerate to synthesize and download a .WAV audio file.
+          Browser preview active (Gemini free-tier daily TTS limit reached). Click Regenerate after quota reset or select a billed Gemini key in Settings &gt; Secrets to export .WAV.
         </p>
       )}
     </div>

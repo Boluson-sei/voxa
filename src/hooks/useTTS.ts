@@ -44,9 +44,9 @@ interface UseTTSOptions {
   }) => void;
 }
 
-const MAX_RETRIES = 5;
-const RETRY_DELAYS_MS = [3000, 8000, 18000, 30000, 45000];
-const SAMPLE_RETRY_DELAYS_MS = [2500, 12000, 25000];
+const MAX_RETRIES = 2;
+const RETRY_DELAYS_MS = [2000, 5000];
+const SAMPLE_RETRY_DELAYS_MS = [2000];
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -131,9 +131,10 @@ export function useTTS({
   }, []);
 
   const speakWithBrowserFallback = useCallback(
-    (text: string, persona: VoicePersona, speed: number) => {
+    (text: string, persona: VoicePersona, speed: number, onEnd?: () => void) => {
       if (typeof window === "undefined" || !("speechSynthesis" in window)) {
         onToast("error", "Browser speech synthesis is not supported on this device.");
+        onEnd?.();
         return;
       }
 
@@ -141,7 +142,10 @@ export function useTTS({
       browserCancelRef.current = false;
 
       const sentences = splitIntoSentences(text);
-      if (sentences.length === 0) return;
+      if (sentences.length === 0) {
+        onEnd?.();
+        return;
+      }
 
       const profile = getBrowserSpeechProfile(persona);
       const voices = window.speechSynthesis.getVoices();
@@ -158,6 +162,7 @@ export function useTTS({
       const speakNext = () => {
         if (browserCancelRef.current || index >= sentences.length) {
           setBrowserSpeaking(false);
+          onEnd?.();
           return;
         }
         const utterance = new SpeechSynthesisUtterance(sentences[index]);
@@ -170,6 +175,7 @@ export function useTTS({
         };
         utterance.onerror = () => {
           setBrowserSpeaking(false);
+          onEnd?.();
         };
         window.speechSynthesis.speak(utterance);
       };
@@ -350,6 +356,7 @@ export function useTTS({
               apiErr.status === 401 ||
               apiErr.code === "NO_API_KEY" ||
               apiErr.code === "API_KEY_ERROR" ||
+              apiErr.code === "DAILY_QUOTA_EXCEEDED" ||
               apiErr.code === "CONTENT_BLOCKED" ||
               apiErr.code === "INVALID_INPUT" ||
               apiErr.code === "MODEL_NOT_FOUND"
@@ -357,17 +364,21 @@ export function useTTS({
               break;
             }
 
+            const isQuota = apiErr.status === 429 || apiErr.code === "QUOTA_EXCEEDED";
+            if (isQuota && apiErr.retryAfterSeconds && apiErr.retryAfterSeconds > 20) {
+              break;
+            }
+
             if (attempt < MAX_RETRIES) {
-              const isQuota = apiErr.status === 429 || apiErr.code === "QUOTA_EXCEEDED";
               const waitMs =
-                isQuota && apiErr.retryAfterSeconds
-                  ? Math.min(65_000, Math.max(2000, apiErr.retryAfterSeconds * 1000 + 600))
+                isQuota && apiErr.retryAfterSeconds && apiErr.retryAfterSeconds <= 20
+                  ? Math.max(2000, apiErr.retryAfterSeconds * 1000 + 500)
                   : RETRY_DELAYS_MS[attempt];
 
               if (isQuota && attempt === 0) {
                 onToast(
                   "info",
-                  `Free quota cooling down — auto-retrying chunk ${i + 1} of ${chunks.length}.`
+                  `Rate limit cooling down — retrying chunk ${i + 1} of ${chunks.length}.`
                 );
               }
               try {
@@ -376,7 +387,7 @@ export function useTTS({
                     ...prev,
                     status: "retrying",
                     statusMessage: isQuota
-                      ? `Free quota cooling down — auto-retrying chunk ${i + 1}/${chunks.length} in ${sec}s…`
+                      ? `Rate limit cooling down — retrying chunk ${i + 1}/${chunks.length} in ${sec}s…`
                       : `Chunk ${i + 1} interrupted — retrying in ${sec}s…`,
                   }));
                 });
@@ -480,9 +491,13 @@ export function useTTS({
         }
 
         if (pcmChunks.length === 0) {
-          const isKeyMissing =
-            fatalError.code === "NO_API_KEY" || fatalError.code === "API_KEY_ERROR";
-          if (isKeyMissing) {
+          const shouldFallbackToBrowser =
+            fatalError.code === "NO_API_KEY" ||
+            fatalError.code === "API_KEY_ERROR" ||
+            fatalError.code === "DAILY_QUOTA_EXCEEDED" ||
+            fatalError.code === "QUOTA_EXCEEDED";
+
+          if (shouldFallbackToBrowser) {
             const estSeconds = estimateSpeechSeconds(trimmed.length, params.speed);
             setReceipt({
               id: `${Date.now()}`,
@@ -506,14 +521,22 @@ export function useTTS({
               language: params.language,
               styleNotes: params.styleNotes,
             });
+            const isQuotaLimit =
+              fatalError.code === "DAILY_QUOTA_EXCEEDED" ||
+              fatalError.code === "QUOTA_EXCEEDED";
+            const notice = isQuotaLimit
+              ? "Gemini free-tier daily TTS limit reached — playing browser preview. Select a billed key in Settings > Secrets (or retry after reset) for .WAV export."
+              : `${fatalError.message} Playing browser preview.`;
             setProgress({
-              status: "error",
+              status: "done",
               completedChunks: 0,
               totalChunks: chunks.length,
-              percent: 0,
-              statusMessage: `${fatalError.message} Playing Basic mode (browser voices).`,
+              percent: 100,
+              statusMessage: isQuotaLimit
+                ? "Playing browser preview (Gemini free daily TTS limit reached)"
+                : `${fatalError.message} Playing browser preview.`,
             });
-            onToast("warning", fatalError.message);
+            onToast("warning", notice);
             speakWithBrowserFallback(trimmed, params.persona, params.speed);
             return;
           }
@@ -667,6 +690,7 @@ export function useTTS({
     async (persona: VoicePersona) => {
       if (previewPlayingId === persona.id) {
         stopSamplePreview();
+        stopBrowserSpeech();
         return;
       }
 
@@ -731,28 +755,23 @@ export function useTTS({
                 ? err
                 : new ApiError(500, "NETWORK_ERROR", "Network connection failed.");
             lastErr = apiErr;
+            const isQuota =
+              apiErr.status === 429 || apiErr.code === "QUOTA_EXCEEDED";
             if (
               apiErr.code === "AUTH_REQUIRED" ||
               apiErr.status === 401 ||
               apiErr.code === "NO_API_KEY" ||
-              apiErr.code === "API_KEY_ERROR"
+              apiErr.code === "API_KEY_ERROR" ||
+              apiErr.code === "DAILY_QUOTA_EXCEEDED" ||
+              (isQuota && (apiErr.retryAfterSeconds ?? 99) > 10)
             ) {
               break;
             }
             if (attempt < SAMPLE_RETRY_DELAYS_MS.length) {
-              const isQuota =
-                apiErr.status === 429 || apiErr.code === "QUOTA_EXCEEDED";
               const waitMs =
-                isQuota && apiErr.retryAfterSeconds
-                  ? Math.min(60_000, Math.max(2000, apiErr.retryAfterSeconds * 1000 + 600))
+                isQuota && apiErr.retryAfterSeconds && apiErr.retryAfterSeconds <= 10
+                  ? Math.max(1500, apiErr.retryAfterSeconds * 1000 + 400)
                   : SAMPLE_RETRY_DELAYS_MS[attempt];
-              if (attempt === 0 && isQuota) {
-                const waitSec = Math.ceil(waitMs / 1000);
-                onToast(
-                  "info",
-                  `Free quota cooling down (${waitSec}s) — loading ${persona.name} sample…`
-                );
-              }
               await sleep(waitMs, controller.signal);
             }
           }
@@ -760,11 +779,27 @@ export function useTTS({
 
         if (lastErr?.code === "AUTH_REQUIRED" || lastErr?.status === 401) {
           onAuthRequired();
-        } else if (lastErr?.code === "NO_API_KEY" || lastErr?.code === "API_KEY_ERROR") {
-          onToast("warning", "API key unavailable. Playing browser voice preview.");
-          speakWithBrowserFallback(sampleLine, persona, 1);
-        } else if (lastErr) {
+        } else if (lastErr?.code === "CONTENT_BLOCKED") {
           onToast("error", lastErr.message);
+        } else if (lastErr) {
+          const isKeyError =
+            lastErr.code === "NO_API_KEY" || lastErr.code === "API_KEY_ERROR";
+          const isQuotaError =
+            lastErr.code === "DAILY_QUOTA_EXCEEDED" ||
+            lastErr.code === "QUOTA_EXCEEDED" ||
+            lastErr.status === 429;
+          onToast(
+            isKeyError ? "warning" : "info",
+            isKeyError
+              ? `API key unavailable — playing browser preview for ${persona.name}.`
+              : isQuotaError
+              ? `Free AI voice quota reached — playing browser preview for ${persona.name}. Add a billed key in Settings > Secrets for full AI previews.`
+              : `Audio service temporarily unavailable — playing browser preview for ${persona.name}.`
+          );
+          setPreviewPlayingId(persona.id);
+          speakWithBrowserFallback(sampleLine, persona, 1, () => {
+            setPreviewPlayingId((curr) => (curr === persona.id ? null : curr));
+          });
         }
       } catch (err) {
         if (!(err instanceof DOMException && err.name === "AbortError")) {

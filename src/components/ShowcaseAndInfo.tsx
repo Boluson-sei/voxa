@@ -75,7 +75,7 @@ const FAQ_ITEMS = [
   },
   {
     q: "What is the character limit?",
-    a: "You can submit up to 20,000 characters at once—roughly 20 minutes of spoken audio. Voxa splits long scripts into ~4,000-character chunks sequentially and joins them into one continuous WAV file.",
+    a: "You can submit up to 20,000 characters at once—roughly 20 minutes of spoken audio. Voxa splits long scripts into ~2,500-character chunks sequentially and joins them into one continuous WAV file.",
   },
   {
     q: "Which languages are supported?",
