@@ -1,7 +1,7 @@
 import { AvatarColorToken, LanguageOption, VoicePersona } from "../types/voxa";
 
 export const MAX_TEXT_LENGTH = 20_000;
-export const CHUNK_CHAR_LIMIT = 2_500;
+export const CHUNK_CHAR_LIMIT = 4_000;
 export const SAMPLE_PREVIEW_MAX_HISTORY = 20;
 
 const AVATAR_PALETTE: AvatarColorToken[] = [

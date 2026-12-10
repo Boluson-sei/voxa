@@ -1,12 +1,19 @@
 export class ApiError extends Error {
   status: number;
   code: string;
+  retryAfterSeconds?: number;
 
-  constructor(status: number, code: string, message: string) {
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    retryAfterSeconds?: number
+  ) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
+    this.retryAfterSeconds = retryAfterSeconds;
   }
 }
 
@@ -86,18 +93,35 @@ export async function generateTtsChunk(params: {
     signal: params.signal,
   });
 
-  const payload = (await res.json().catch(() => ({}))) as {
+  const rawText = await res.text();
+  let payload: {
     audioBase64?: string;
     mimeType?: string;
     error?: string;
     message?: string;
-  };
+    retryAfterSeconds?: number;
+  } = {};
+
+  if (rawText) {
+    try {
+      payload = JSON.parse(rawText);
+    } catch {
+      payload = {};
+    }
+  }
 
   if (!res.ok || !payload.audioBase64) {
+    const fallbackMsg =
+      res.status >= 500
+        ? `Audio server temporarily busy (HTTP ${res.status}). Retrying…`
+        : "Speech generation failed.";
     throw new ApiError(
       res.status,
-      payload.error || "TTS_ERROR",
-      payload.message || "Speech generation failed."
+      payload.error || (res.status === 429 ? "QUOTA_EXCEEDED" : "TTS_ERROR"),
+      payload.message || fallbackMsg,
+      typeof payload.retryAfterSeconds === "number"
+        ? payload.retryAfterSeconds
+        : undefined
     );
   }
 

@@ -10,6 +10,7 @@ import { getAuth } from "firebase-admin/auth";
 
 // Keep model IDs in one place at the top of the file so they are easy to change.
 export const TTS_MODEL = "gemini-3.8-flash-lite-tts";
+export const TTS_FALLBACK_MODEL = "gemini-3.8-flash-tts";
 export const STT_MODEL = "gemini-3.5-transcribe";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -184,7 +185,25 @@ const ttsAi = apiKey
     })
   : null;
 
-function classifyGeminiError(err: unknown): { status: number; code: string; message: string } {
+function parseRetryAfterMs(err: unknown): number {
+  const raw = err instanceof Error ? err.message : String(err ?? "");
+  const jsonRetryMatch = raw.match(/"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/i);
+  if (jsonRetryMatch) {
+    return Math.max(1000, Math.ceil(parseFloat(jsonRetryMatch[1]) * 1000));
+  }
+  const textRetryMatch = raw.match(/retry in\s+(\d+(?:\.\d+)?)s/i);
+  if (textRetryMatch) {
+    return Math.max(1000, Math.ceil(parseFloat(textRetryMatch[1]) * 1000));
+  }
+  return 20_000;
+}
+
+function classifyGeminiError(err: unknown): {
+  status: number;
+  code: string;
+  message: string;
+  retryAfterSeconds?: number;
+} {
   const raw = err instanceof Error ? err.message : String(err ?? "Unknown error");
   const lower = raw.toLowerCase();
 
@@ -194,10 +213,12 @@ function classifyGeminiError(err: unknown): { status: number; code: string; mess
     lower.includes("quota") ||
     lower.includes("rate limit")
   ) {
+    const retryAfterSeconds = Math.max(2, Math.ceil(parseRetryAfterMs(err) / 1000));
     return {
       status: 429,
       code: "QUOTA_EXCEEDED",
-      message: "The free quota is busy. Retrying…",
+      message: `Free quota is cooling down. Auto-retrying in ${retryAfterSeconds}s…`,
+      retryAfterSeconds,
     };
   }
 
@@ -239,6 +260,130 @@ function classifyGeminiError(err: unknown): { status: number; code: string; mess
 
 const sampleTtsCache = new Map<string, { audioBase64: string; mimeType: string }>();
 const MAX_SAMPLE_CACHE_ENTRIES = 160;
+const DISK_SAMPLE_CACHE_DIR = "/tmp/voxa-sample-cache";
+
+try {
+  fs.mkdirSync(DISK_SAMPLE_CACHE_DIR, { recursive: true });
+} catch {
+  // Ignore if /tmp is read-only
+}
+
+function getCachedSample(cacheKey: string): { audioBase64: string; mimeType: string } | null {
+  if (!cacheKey) return null;
+  const mem = sampleTtsCache.get(cacheKey);
+  if (mem) return mem;
+  try {
+    const hash = crypto.createHash("sha256").update(cacheKey).digest("hex").slice(0, 24);
+    const filePath = path.join(DISK_SAMPLE_CACHE_DIR, `${hash}.json`);
+    if (fs.existsSync(filePath)) {
+      const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as {
+        audioBase64?: string;
+        mimeType?: string;
+      };
+      if (parsed.audioBase64) {
+        const entry = {
+          audioBase64: parsed.audioBase64,
+          mimeType: parsed.mimeType || "audio/wav",
+        };
+        sampleTtsCache.set(cacheKey, entry);
+        return entry;
+      }
+    }
+  } catch {
+    // Ignore disk cache errors
+  }
+  return null;
+}
+
+function setCachedSample(cacheKey: string, payload: { audioBase64: string; mimeType: string }) {
+  if (!cacheKey) return;
+  if (sampleTtsCache.size >= MAX_SAMPLE_CACHE_ENTRIES) {
+    const oldestKey = sampleTtsCache.keys().next().value;
+    if (oldestKey) sampleTtsCache.delete(oldestKey);
+  }
+  sampleTtsCache.set(cacheKey, payload);
+  try {
+    const hash = crypto.createHash("sha256").update(cacheKey).digest("hex").slice(0, 24);
+    const filePath = path.join(DISK_SAMPLE_CACHE_DIR, `${hash}.json`);
+    fs.writeFileSync(filePath, JSON.stringify(payload), "utf8");
+  } catch {
+    // Ignore disk cache write errors
+  }
+}
+
+const ttsModelCooldownUntil: Record<string, number> = {
+  [TTS_MODEL]: 0,
+  [TTS_FALLBACK_MODEL]: 0,
+};
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function callSingleTtsModel(params: {
+  model: string;
+  text: string;
+  voiceName: string;
+  style: string;
+}) {
+  if (!ttsAi) throw new Error("NO_API_KEY");
+  const { model, text, voiceName, style } = params;
+
+  const invoke = async (useStyleMetadata: boolean) => {
+    const response = await ttsAi.models.generateContent({
+      model,
+      contents: [
+        {
+          role: "user",
+          parts: [
+            {
+              text,
+              ...(useStyleMetadata && style ? { speechMetadata: { style } } : {}),
+            },
+          ],
+        },
+      ],
+      config: {
+        responseModalities: ["AUDIO"],
+        speechConfig: {
+          voiceConfig: {
+            prebuiltVoiceConfig: { voiceName },
+          },
+        },
+      },
+    });
+    const candidate = response.candidates?.[0];
+    const part = candidate?.content?.parts?.find((p) => p.inlineData?.data);
+    const inlineData = part?.inlineData;
+    return { candidate, inlineData };
+  };
+
+  try {
+    const first = await invoke(true);
+    if (first.inlineData?.data) return first;
+    // Retry once without speechMetadata if model returned empty audio (unless blocked by safety)
+    if (
+      first.candidate?.finishReason &&
+      String(first.candidate.finishReason).includes("SAFETY")
+    ) {
+      return first;
+    }
+    if (style) {
+      return await invoke(false);
+    }
+    return first;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err ?? "");
+    if (
+      style &&
+      msg.toLowerCase().includes("invalid_argument") &&
+      msg.toLowerCase().includes("speechmetadata")
+    ) {
+      return await invoke(false);
+    }
+    throw err;
+  }
+}
 
 async function startServer() {
   const app = express();
@@ -352,7 +497,8 @@ async function startServer() {
       ? `${TTS_MODEL}|${cleanVoice}|${cleanStyle}|${text}`
       : "";
 
-    if (sampleCacheKey && sampleTtsCache.has(sampleCacheKey)) {
+    const cachedSample = getCachedSample(sampleCacheKey);
+    if (cachedSample) {
       if (!user) {
         if (sampleRequest) {
           writeTrialCookie(req, res, {
@@ -367,7 +513,7 @@ async function startServer() {
           });
         }
       }
-      return res.json(sampleTtsCache.get(sampleCacheKey));
+      return res.json(cachedSample);
     }
 
     let clientAborted = false;
@@ -378,35 +524,88 @@ async function startServer() {
     });
 
     try {
-      const response = await ttsAi.models.generateContent({
-        model: TTS_MODEL,
-        contents: [
-          {
-            role: "user",
-            parts: [
-              {
-                text,
-                ...(cleanStyle ? { speechMetadata: { style: cleanStyle } } : {}),
-              },
-            ],
-          },
-        ],
-        config: {
-          responseModalities: ["AUDIO"],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName: cleanVoice },
-            },
-          },
-        },
-      });
+      const models = [TTS_MODEL, TTS_FALLBACK_MODEL];
+      const now = Date.now();
+      // Prefer whichever model is not currently in cooldown
+      const orderedModels = [...models].sort(
+        (a, b) => (ttsModelCooldownUntil[a] || 0) - (ttsModelCooldownUntil[b] || 0)
+      );
+
+      let lastErr: unknown = null;
+      let result: Awaited<ReturnType<typeof callSingleTtsModel>> | null = null;
+
+      // If all models are in cooldown, wait briefly server-side if <= 14s, otherwise return 429 with exact retryAfterSeconds
+      const soonestReadyAt = ttsModelCooldownUntil[orderedModels[0]] || 0;
+      const waitNeededMs = soonestReadyAt - now;
+      if (waitNeededMs > 0) {
+        if (waitNeededMs <= 14_000) {
+          await sleepMs(waitNeededMs + 250);
+          if (clientAborted) return;
+        } else {
+          const retryAfterSeconds = Math.ceil(waitNeededMs / 1000);
+          return res.status(429).json({
+            error: "QUOTA_EXCEEDED",
+            retryAfterSeconds,
+            message: `Free quota is cooling down. Auto-retrying in ${retryAfterSeconds}s…`,
+          });
+        }
+      }
+
+      for (const model of orderedModels) {
+        if (clientAborted) return;
+        if ((ttsModelCooldownUntil[model] || 0) > Date.now()) {
+          continue;
+        }
+        try {
+          result = await callSingleTtsModel({
+            model,
+            text,
+            voiceName: cleanVoice,
+            style: cleanStyle,
+          });
+          ttsModelCooldownUntil[model] = 0;
+          break;
+        } catch (err) {
+          lastErr = err;
+          const mapped = classifyGeminiError(err);
+          if (mapped.code === "QUOTA_EXCEEDED") {
+            const cooldownMs = parseRetryAfterMs(err);
+            ttsModelCooldownUntil[model] = Date.now() + cooldownMs;
+            continue;
+          }
+          throw err;
+        }
+      }
 
       if (clientAborted) return;
 
-      const candidate = response.candidates?.[0];
-      const part = candidate?.content?.parts?.find((p) => p.inlineData?.data);
-      const inlineData = part?.inlineData;
+      if (!result) {
+        if (lastErr) {
+          const mapped = classifyGeminiError(lastErr);
+          const nextReady = Math.min(
+            ttsModelCooldownUntil[TTS_MODEL] || Date.now() + 15_000,
+            ttsModelCooldownUntil[TTS_FALLBACK_MODEL] || Date.now() + 15_000
+          );
+          const retryAfterSeconds = Math.max(
+            2,
+            Math.ceil((nextReady - Date.now()) / 1000)
+          );
+          return res.status(mapped.status).json({
+            error: mapped.code,
+            retryAfterSeconds: mapped.code === "QUOTA_EXCEEDED" ? retryAfterSeconds : undefined,
+            message:
+              mapped.code === "QUOTA_EXCEEDED"
+                ? `Free quota is cooling down. Auto-retrying in ${retryAfterSeconds}s…`
+                : mapped.message,
+          });
+        }
+        return res.status(502).json({
+          error: "EMPTY_AUDIO",
+          message: "No audio data was returned for this chunk.",
+        });
+      }
 
+      const { candidate, inlineData } = result;
       if (!inlineData?.data) {
         if (candidate?.finishReason && String(candidate.finishReason).includes("SAFETY")) {
           return res.status(422).json({
@@ -426,11 +625,7 @@ async function startServer() {
       };
 
       if (sampleCacheKey) {
-        if (sampleTtsCache.size >= MAX_SAMPLE_CACHE_ENTRIES) {
-          const oldestKey = sampleTtsCache.keys().next().value;
-          if (oldestKey) sampleTtsCache.delete(oldestKey);
-        }
-        sampleTtsCache.set(sampleCacheKey, payload);
+        setCachedSample(sampleCacheKey, payload);
       }
 
       if (!user) {
@@ -455,6 +650,7 @@ async function startServer() {
       const mapped = classifyGeminiError(err);
       return res.status(mapped.status).json({
         error: mapped.code,
+        retryAfterSeconds: mapped.retryAfterSeconds,
         message: mapped.message,
       });
     }

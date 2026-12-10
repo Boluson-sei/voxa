@@ -455,7 +455,7 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
 
       {isFallback && (
         <p className="mt-2.5 text-xs text-[var(--warning)]">
-          Basic mode (browser voices): WAV download is unavailable because your browser plays speech synthesis directly without generating an audio file.
+          Browser preview only: click Regenerate to synthesize and download a .WAV audio file.
         </p>
       )}
     </div>

@@ -44,9 +44,9 @@ interface UseTTSOptions {
   }) => void;
 }
 
-const MAX_RETRIES = 3;
-const RETRY_DELAYS_MS = [2000, 5000, 10000];
-const SAMPLE_RETRY_DELAYS_MS = [1500, 3500];
+const MAX_RETRIES = 5;
+const RETRY_DELAYS_MS = [3000, 8000, 18000, 30000, 45000];
+const SAMPLE_RETRY_DELAYS_MS = [2500, 12000, 25000];
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -64,6 +64,20 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
     };
     signal?.addEventListener("abort", onAbort, { once: true });
   });
+}
+
+async function sleepWithCountdown(
+  ms: number,
+  signal: AbortSignal | undefined,
+  onTick: (remainingSec: number) => void
+): Promise<void> {
+  const endAt = Date.now() + ms;
+  while (true) {
+    const remainingMs = endAt - Date.now();
+    if (remainingMs <= 0) return;
+    onTick(Math.max(1, Math.ceil(remainingMs / 1000)));
+    await sleep(Math.min(1000, remainingMs), signal);
+  }
 }
 
 export function useTTS({
@@ -345,19 +359,27 @@ export function useTTS({
 
             if (attempt < MAX_RETRIES) {
               const isQuota = apiErr.status === 429 || apiErr.code === "QUOTA_EXCEEDED";
-              const msg = isQuota
-                ? "The free quota is busy. Retrying…"
-                : `Chunk ${i + 1} interrupted. Retrying…`;
-              setProgress((prev) => ({
-                ...prev,
-                status: "retrying",
-                statusMessage: msg,
-              }));
+              const waitMs =
+                isQuota && apiErr.retryAfterSeconds
+                  ? Math.min(65_000, Math.max(2000, apiErr.retryAfterSeconds * 1000 + 600))
+                  : RETRY_DELAYS_MS[attempt];
+
               if (isQuota && attempt === 0) {
-                onToast("warning", "The free quota is busy. Retrying…");
+                onToast(
+                  "info",
+                  `Free quota cooling down — auto-retrying chunk ${i + 1} of ${chunks.length}.`
+                );
               }
               try {
-                await sleep(RETRY_DELAYS_MS[attempt], controller.signal);
+                await sleepWithCountdown(waitMs, controller.signal, (sec) => {
+                  setProgress((prev) => ({
+                    ...prev,
+                    status: "retrying",
+                    statusMessage: isQuota
+                      ? `Free quota cooling down — auto-retrying chunk ${i + 1}/${chunks.length} in ${sec}s…`
+                      : `Chunk ${i + 1} interrupted — retrying in ${sec}s…`,
+                  }));
+                });
               } catch {
                 wasCancelled = true;
                 break;
@@ -458,41 +480,52 @@ export function useTTS({
         }
 
         if (pcmChunks.length === 0) {
-          const estSeconds = estimateSpeechSeconds(trimmed.length, params.speed);
-          setReceipt({
-            id: `${Date.now()}`,
-            voiceId: params.persona.id,
-            voiceName: params.persona.name,
-            personaStyle: styleInstruction,
-            characters: trimmed.length,
-            chunksCompleted: 0,
-            chunksTotal: chunks.length,
-            durationSeconds: estSeconds,
-            fileSizeBytes: 0,
-            generatedAt: new Date().toLocaleTimeString([], {
-              hour: "2-digit",
-              minute: "2-digit",
-              second: "2-digit",
-            }),
-            audioUrl: null,
-            mode: "browser-fallback",
-            text: trimmed,
-            speed: params.speed,
-            language: params.language,
-            styleNotes: params.styleNotes,
-          });
+          const isKeyMissing =
+            fatalError.code === "NO_API_KEY" || fatalError.code === "API_KEY_ERROR";
+          if (isKeyMissing) {
+            const estSeconds = estimateSpeechSeconds(trimmed.length, params.speed);
+            setReceipt({
+              id: `${Date.now()}`,
+              voiceId: params.persona.id,
+              voiceName: params.persona.name,
+              personaStyle: styleInstruction,
+              characters: trimmed.length,
+              chunksCompleted: 0,
+              chunksTotal: chunks.length,
+              durationSeconds: estSeconds,
+              fileSizeBytes: 0,
+              generatedAt: new Date().toLocaleTimeString([], {
+                hour: "2-digit",
+                minute: "2-digit",
+                second: "2-digit",
+              }),
+              audioUrl: null,
+              mode: "browser-fallback",
+              text: trimmed,
+              speed: params.speed,
+              language: params.language,
+              styleNotes: params.styleNotes,
+            });
+            setProgress({
+              status: "error",
+              completedChunks: 0,
+              totalChunks: chunks.length,
+              percent: 0,
+              statusMessage: `${fatalError.message} Playing Basic mode (browser voices).`,
+            });
+            onToast("warning", fatalError.message);
+            speakWithBrowserFallback(trimmed, params.persona, params.speed);
+            return;
+          }
+
           setProgress({
             status: "error",
             completedChunks: 0,
             totalChunks: chunks.length,
             percent: 0,
-            statusMessage: `${fatalError.message} Playing Basic mode (browser voices).`,
+            statusMessage: `${fatalError.message} Click Generate voice to retry.`,
           });
-          onToast(
-            "warning",
-            `${fatalError.message} Switched to Basic mode (browser voices).`
-          );
-          speakWithBrowserFallback(trimmed, params.persona, params.speed);
+          onToast("error", fatalError.message);
           return;
         }
 
@@ -707,10 +740,20 @@ export function useTTS({
               break;
             }
             if (attempt < SAMPLE_RETRY_DELAYS_MS.length) {
-              if (attempt === 0 && (apiErr.status === 429 || apiErr.code === "QUOTA_EXCEEDED")) {
-                onToast("warning", `The free quota is busy. Retrying ${persona.name} sample…`);
+              const isQuota =
+                apiErr.status === 429 || apiErr.code === "QUOTA_EXCEEDED";
+              const waitMs =
+                isQuota && apiErr.retryAfterSeconds
+                  ? Math.min(60_000, Math.max(2000, apiErr.retryAfterSeconds * 1000 + 600))
+                  : SAMPLE_RETRY_DELAYS_MS[attempt];
+              if (attempt === 0 && isQuota) {
+                const waitSec = Math.ceil(waitMs / 1000);
+                onToast(
+                  "info",
+                  `Free quota cooling down (${waitSec}s) — loading ${persona.name} sample…`
+                );
               }
-              await sleep(SAMPLE_RETRY_DELAYS_MS[attempt], controller.signal);
+              await sleep(waitMs, controller.signal);
             }
           }
         }
