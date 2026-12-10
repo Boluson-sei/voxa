@@ -1,4 +1,4 @@
-import { AlertCircle, AlertTriangle, Info, Loader2, X } from "lucide-react";
+import { AlertCircle, AlertTriangle, ExternalLink, Info, Loader2, X } from "lucide-react";
 import React, { useEffect } from "react";
 import { LANGUAGE_OPTIONS, VOICE_PERSONAS } from "../constants/voices";
 import { ThemePreference, ToastItem, VoxaSettings } from "../types/voxa";
@@ -139,9 +139,16 @@ export const ModalSheet: React.FC<{
 export const GmailAuthModal: React.FC<{
   open: boolean;
   signingIn: boolean;
+  authError: string | null;
+  guestTrialUsed: boolean;
   onSignIn: () => Promise<boolean>;
   onClose: () => void;
-}> = ({ open, signingIn, onSignIn, onClose }) => {
+}> = ({ open, signingIn, authError, guestTrialUsed, onSignIn, onClose }) => {
+  const isEmbedded =
+    typeof window !== "undefined" && window.self !== window.top;
+  const currentUrl =
+    typeof window !== "undefined" ? window.location.href : "#";
+
   return (
     <ModalSheet
       open={open}
@@ -150,8 +157,47 @@ export const GmailAuthModal: React.FC<{
     >
       <div className="space-y-4">
         <p className="text-sm leading-relaxed text-[var(--muted)]">
-          You have used your <strong className="text-[var(--text)]">1 free guest session</strong>. Sign in with your Gmail account to continue generating voices, downloading WAV files, and transcribing audio for free.
+          {guestTrialUsed ? (
+            <>
+              You have used your{" "}
+              <strong className="text-[var(--text)]">1 free guest session</strong>.
+              Sign in with your Gmail account to continue generating voices,
+              downloading WAV files, and transcribing audio for free.
+            </>
+          ) : (
+            <>
+              Sign in with your Gmail account for unlimited free voice
+              generations, WAV downloads, and audio transcriptions.
+            </>
+          )}
         </p>
+
+        {authError && (
+          <div
+            role="alert"
+            className="rounded-[8px] border border-[var(--danger)]/40 bg-[var(--danger)]/10 p-3 space-y-2"
+          >
+            <div className="flex items-start gap-2">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[var(--danger)]" />
+              <p className="text-xs leading-relaxed text-[var(--text)]">
+                {authError}
+              </p>
+            </div>
+            {(isEmbedded ||
+              authError.toLowerCase().includes("new tab") ||
+              authError.toLowerCase().includes("popup")) && (
+              <a
+                href={currentUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex h-8 items-center gap-1.5 rounded-[6px] border border-[var(--border-strong)] bg-[var(--panel)] px-3 text-xs font-medium text-[var(--text)] hover:border-[var(--signal)] transition-colors"
+              >
+                <ExternalLink className="h-3.5 w-3.5 text-[var(--signal)]" />
+                <span>Open Voxa in new tab</span>
+              </a>
+            )}
+          </div>
+        )}
 
         <dl className="divide-y divide-[var(--border)] rounded-[8px] border border-[var(--border)] bg-[var(--panel-2)] px-3.5 font-mono text-xs">
           <div className="flex items-center justify-between py-2">
@@ -190,7 +236,13 @@ export const GmailAuthModal: React.FC<{
             ) : (
               <GoogleLogoIcon className="h-4 w-4" />
             )}
-            <span>{signingIn ? "Signing in…" : "Sign in with Gmail"}</span>
+            <span>
+              {signingIn
+                ? "Signing in…"
+                : authError
+                ? "Retry Gmail sign-in"
+                : "Sign in with Gmail"}
+            </span>
           </button>
         </div>
       </div>

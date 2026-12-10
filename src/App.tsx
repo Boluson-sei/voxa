@@ -69,6 +69,8 @@ export default function App() {
     user,
     authReady,
     signingIn,
+    authError,
+    clearAuthError,
     guestTrialUsed,
     isAdmin,
     getAuthToken,
@@ -77,6 +79,12 @@ export default function App() {
     markGuestTrialUsed,
     recordSignedInGeneration,
   } = useAuth(addToast);
+
+  useEffect(() => {
+    if (authError) {
+      setAuthModalOpen(true);
+    }
+  }, [authError]);
 
   useEffect(() => {
     if (!authReady) return;
@@ -697,8 +705,13 @@ export default function App() {
       <GmailAuthModal
         open={authModalOpen}
         signingIn={signingIn}
+        authError={authError}
+        guestTrialUsed={guestTrialUsed}
         onSignIn={signInWithGmail}
-        onClose={() => setAuthModalOpen(false)}
+        onClose={() => {
+          clearAuthError();
+          setAuthModalOpen(false);
+        }}
       />
 
       <ToastContainer toasts={toasts} onDismiss={dismissToast} />
