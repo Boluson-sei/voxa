@@ -26,6 +26,11 @@ interface CachedGeneration {
 }
 
 interface UseTTSOptions {
+  isAuthenticated: boolean;
+  guestTrialUsed: boolean;
+  getAuthToken: () => Promise<string | null>;
+  onGuestTrialUsed: () => void;
+  onAuthRequired: () => void;
   onToast: (type: "info" | "warning" | "error", message: string) => void;
   onSaveHistory: (entry: {
     fullText: string;
@@ -40,7 +45,8 @@ interface UseTTSOptions {
 }
 
 const MAX_RETRIES = 3;
-const RETRY_DELAYS_MS = [1000, 2000, 4000];
+const RETRY_DELAYS_MS = [2000, 5000, 10000];
+const SAMPLE_RETRY_DELAYS_MS = [1500, 3500];
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -60,7 +66,15 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-export function useTTS({ onToast, onSaveHistory }: UseTTSOptions) {
+export function useTTS({
+  isAuthenticated,
+  guestTrialUsed,
+  getAuthToken,
+  onGuestTrialUsed,
+  onAuthRequired,
+  onToast,
+  onSaveHistory,
+}: UseTTSOptions) {
   const [progress, setProgress] = useState<GenerationProgress>({
     status: "idle",
     completedChunks: 0,
@@ -74,6 +88,7 @@ export function useTTS({ onToast, onSaveHistory }: UseTTSOptions) {
   const [browserSpeaking, setBrowserSpeaking] = useState(false);
 
   const abortControllerRef = useRef<AbortController | null>(null);
+  const sampleAbortRef = useRef<AbortController | null>(null);
   const resultCacheRef = useRef<Map<string, CachedGeneration>>(new Map());
   const sampleCacheRef = useRef<Map<string, Blob>>(new Map());
   const sampleAudioRef = useRef<HTMLAudioElement | null>(null);
@@ -81,10 +96,10 @@ export function useTTS({ onToast, onSaveHistory }: UseTTSOptions) {
   const activeReceiptUrlRef = useRef<string | null>(null);
   const browserCancelRef = useRef(false);
 
-  // Cleanup URLs and speechSynthesis on unmount
   useEffect(() => {
     return () => {
       abortControllerRef.current?.abort();
+      sampleAbortRef.current?.abort();
       if (activeReceiptUrlRef.current) URL.revokeObjectURL(activeReceiptUrlRef.current);
       if (sampleObjectUrlRef.current) URL.revokeObjectURL(sampleObjectUrlRef.current);
       if (typeof window !== "undefined" && "speechSynthesis" in window) {
@@ -164,12 +179,19 @@ export function useTTS({ onToast, onSaveHistory }: UseTTSOptions) {
         return;
       }
 
-      // Cancel any ongoing work
+      // Enforce one-time guest limit before starting a new generation
+      if (!isAuthenticated && guestTrialUsed) {
+        onAuthRequired();
+        return;
+      }
+
       abortControllerRef.current?.abort();
+      sampleAbortRef.current?.abort();
       stopBrowserSpeech();
 
       const controller = new AbortController();
       abortControllerRef.current = controller;
+      const runId = `run-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
       const styleInstruction = buildStyleInstruction(
         params.persona,
@@ -182,7 +204,6 @@ export function useTTS({ onToast, onSaveHistory }: UseTTSOptions) {
         `${params.persona.id}|${styleInstruction}|${params.speed}|${trimmed}`
       );
 
-      // Instant hit from in-memory cache
       const cached = resultCacheRef.current.get(cacheKey);
       if (cached) {
         if (activeReceiptUrlRef.current) {
@@ -221,6 +242,9 @@ export function useTTS({ onToast, onSaveHistory }: UseTTSOptions) {
           percent: 100,
           statusMessage: "Loaded from session cache",
         });
+        if (!isAuthenticated) {
+          onGuestTrialUsed();
+        }
         onSaveHistory({
           fullText: trimmed,
           voiceId: params.persona.id,
@@ -233,6 +257,8 @@ export function useTTS({ onToast, onSaveHistory }: UseTTSOptions) {
         });
         return;
       }
+
+      const authToken = await getAuthToken();
 
       setProgress({
         status: "generating",
@@ -250,6 +276,15 @@ export function useTTS({ onToast, onSaveHistory }: UseTTSOptions) {
         if (controller.signal.aborted) {
           wasCancelled = true;
           break;
+        }
+
+        if (i > 0) {
+          try {
+            await sleep(400, controller.signal);
+          } catch {
+            wasCancelled = true;
+            break;
+          }
         }
 
         setProgress({
@@ -274,6 +309,10 @@ export function useTTS({ onToast, onSaveHistory }: UseTTSOptions) {
               text: chunks[i],
               baseVoice: params.persona.baseVoice,
               style: styleInstruction,
+              runId,
+              isSample: false,
+              isFinalChunk: i === chunks.length - 1,
+              authToken,
               signal: controller.signal,
             });
             const pcm = extractPcmFromBase64(res.audioBase64);
@@ -292,8 +331,9 @@ export function useTTS({ onToast, onSaveHistory }: UseTTSOptions) {
                 : new ApiError(500, "NETWORK_ERROR", "Network connection failed.");
             lastErr = apiErr;
 
-            // Non-retryable errors: missing API key, invalid key, content blocked
             if (
+              apiErr.code === "AUTH_REQUIRED" ||
+              apiErr.status === 401 ||
               apiErr.code === "NO_API_KEY" ||
               apiErr.code === "API_KEY_ERROR" ||
               apiErr.code === "CONTENT_BLOCKED" ||
@@ -313,7 +353,7 @@ export function useTTS({ onToast, onSaveHistory }: UseTTSOptions) {
                 status: "retrying",
                 statusMessage: msg,
               }));
-              if (isQuota) {
+              if (isQuota && attempt === 0) {
                 onToast("warning", "The free quota is busy. Retrying…");
               }
               try {
@@ -333,12 +373,12 @@ export function useTTS({ onToast, onSaveHistory }: UseTTSOptions) {
           break;
         }
 
-        // Yield between chunks so the UI never freezes
         await yieldToMain();
       }
 
       if (wasCancelled) {
         if (pcmChunks.length > 0) {
+          if (!isAuthenticated) onGuestTrialUsed();
           await yieldToMain();
           const { blob, durationSeconds } = concatenatePcmToWav(pcmChunks);
           if (activeReceiptUrlRef.current) {
@@ -375,9 +415,9 @@ export function useTTS({ onToast, onSaveHistory }: UseTTSOptions) {
             completedChunks: pcmChunks.length,
             totalChunks: chunks.length,
             percent: Math.round((pcmChunks.length / chunks.length) * 100),
-            statusMessage: `Cancelled after ${pcmChunks.length} of ${chunks.length} chunks — partial audio ready`,
+            statusMessage: `Cancelled after ${pcmChunks.length} of ${chunks.length} chunks — partial .WAV ready`,
           });
-          onToast("info", `Generation cancelled. ${pcmChunks.length} completed chunks are ready to play.`);
+          onToast("info", `Generation cancelled. ${pcmChunks.length} completed chunks are ready to play and download.`);
         } else {
           setProgress({
             status: "cancelled",
@@ -392,6 +432,19 @@ export function useTTS({ onToast, onSaveHistory }: UseTTSOptions) {
       }
 
       if (fatalError) {
+        if (fatalError.code === "AUTH_REQUIRED" || fatalError.status === 401) {
+          onGuestTrialUsed();
+          setProgress({
+            status: "idle",
+            completedChunks: 0,
+            totalChunks: 0,
+            percent: 0,
+            statusMessage: "",
+          });
+          onAuthRequired();
+          return;
+        }
+
         if (fatalError.code === "CONTENT_BLOCKED") {
           setProgress({
             status: "error",
@@ -404,7 +457,6 @@ export function useTTS({ onToast, onSaveHistory }: UseTTSOptions) {
           return;
         }
 
-        // Fallback to Basic mode (browser voices) when API key is missing or TTS permanently fails
         if (pcmChunks.length === 0) {
           const estSeconds = estimateSpeechSeconds(trimmed.length, params.speed);
           setReceipt({
@@ -430,11 +482,11 @@ export function useTTS({ onToast, onSaveHistory }: UseTTSOptions) {
             styleNotes: params.styleNotes,
           });
           setProgress({
-            status: "done",
+            status: "error",
             completedChunks: 0,
             totalChunks: chunks.length,
-            percent: 100,
-            statusMessage: "Basic mode (browser voices)",
+            percent: 0,
+            statusMessage: `${fatalError.message} Playing Basic mode (browser voices).`,
           });
           onToast(
             "warning",
@@ -444,7 +496,7 @@ export function useTTS({ onToast, onSaveHistory }: UseTTSOptions) {
           return;
         }
 
-        // If some chunks succeeded before error, let user play partial WAV
+        if (!isAuthenticated) onGuestTrialUsed();
         await yieldToMain();
         const { blob, durationSeconds } = concatenatePcmToWav(pcmChunks);
         if (activeReceiptUrlRef.current) {
@@ -480,13 +532,16 @@ export function useTTS({ onToast, onSaveHistory }: UseTTSOptions) {
           completedChunks: pcmChunks.length,
           totalChunks: chunks.length,
           percent: Math.round((pcmChunks.length / chunks.length) * 100),
-          statusMessage: `${fatalError.message} Partial audio (${pcmChunks.length}/${chunks.length} chunks) preserved.`,
+          statusMessage: `${fatalError.message} Partial .WAV (${pcmChunks.length}/${chunks.length} chunks) ready to download.`,
         });
         onToast("error", fatalError.message);
         return;
       }
 
-      // All chunks succeeded! Join off-block with yield and build final WAV
+      if (!isAuthenticated) {
+        onGuestTrialUsed();
+      }
+
       await yieldToMain();
       const { blob, durationSeconds } = concatenatePcmToWav(pcmChunks);
 
@@ -545,7 +600,17 @@ export function useTTS({ onToast, onSaveHistory }: UseTTSOptions) {
         styleNotes: params.styleNotes,
       });
     },
-    [onSaveHistory, onToast, speakWithBrowserFallback, stopBrowserSpeech]
+    [
+      getAuthToken,
+      guestTrialUsed,
+      isAuthenticated,
+      onAuthRequired,
+      onGuestTrialUsed,
+      onSaveHistory,
+      onToast,
+      speakWithBrowserFallback,
+      stopBrowserSpeech,
+    ]
   );
 
   const cancel = useCallback(() => {
@@ -553,6 +618,7 @@ export function useTTS({ onToast, onSaveHistory }: UseTTSOptions) {
   }, []);
 
   const stopSamplePreview = useCallback(() => {
+    sampleAbortRef.current?.abort();
     if (sampleAudioRef.current) {
       sampleAudioRef.current.pause();
       sampleAudioRef.current = null;
@@ -566,7 +632,6 @@ export function useTTS({ onToast, onSaveHistory }: UseTTSOptions) {
 
   const playVoiceSample = useCallback(
     async (persona: VoicePersona) => {
-      // Toggle off if already playing this voice sample
       if (previewPlayingId === persona.id) {
         stopSamplePreview();
         return;
@@ -598,34 +663,83 @@ export function useTTS({ onToast, onSaveHistory }: UseTTSOptions) {
         return;
       }
 
+      const controller = new AbortController();
+      sampleAbortRef.current = controller;
       setPreviewLoadingId(persona.id);
+
+      const sampleLine = `Hi, I'm ${persona.name}. This is how I sound.`;
+      const sampleStyle = buildStyleInstruction(persona, 1, "auto", "");
+      const authToken = await getAuthToken();
+
       try {
-        const sampleLine = `Hi, I'm ${persona.name}. This is how I sound.`;
-        const res = await generateTtsChunk({
-          text: sampleLine,
-          baseVoice: persona.baseVoice,
-          style: persona.style,
-        });
-        const pcm = extractPcmFromBase64(res.audioBase64);
-        const { blob } = concatenatePcmToWav([pcm]);
-        sampleCacheRef.current.set(persona.id, blob);
-        playBlob(blob);
+        let lastErr: ApiError | null = null;
+        for (let attempt = 0; attempt <= SAMPLE_RETRY_DELAYS_MS.length; attempt++) {
+          if (controller.signal.aborted) return;
+          try {
+            const res = await generateTtsChunk({
+              text: sampleLine,
+              baseVoice: persona.baseVoice,
+              style: sampleStyle,
+              isSample: true,
+              authToken,
+              signal: controller.signal,
+            });
+            const pcm = extractPcmFromBase64(res.audioBase64);
+            const { blob } = concatenatePcmToWav([pcm]);
+            sampleCacheRef.current.set(persona.id, blob);
+            playBlob(blob);
+            return;
+          } catch (err) {
+            if (err instanceof DOMException && err.name === "AbortError") {
+              return;
+            }
+            const apiErr =
+              err instanceof ApiError
+                ? err
+                : new ApiError(500, "NETWORK_ERROR", "Network connection failed.");
+            lastErr = apiErr;
+            if (
+              apiErr.code === "AUTH_REQUIRED" ||
+              apiErr.status === 401 ||
+              apiErr.code === "NO_API_KEY" ||
+              apiErr.code === "API_KEY_ERROR"
+            ) {
+              break;
+            }
+            if (attempt < SAMPLE_RETRY_DELAYS_MS.length) {
+              if (attempt === 0 && (apiErr.status === 429 || apiErr.code === "QUOTA_EXCEEDED")) {
+                onToast("warning", `The free quota is busy. Retrying ${persona.name} sample…`);
+              }
+              await sleep(SAMPLE_RETRY_DELAYS_MS[attempt], controller.signal);
+            }
+          }
+        }
+
+        if (lastErr?.code === "AUTH_REQUIRED" || lastErr?.status === 401) {
+          onAuthRequired();
+        } else if (lastErr?.code === "NO_API_KEY" || lastErr?.code === "API_KEY_ERROR") {
+          onToast("warning", "API key unavailable. Playing browser voice preview.");
+          speakWithBrowserFallback(sampleLine, persona, 1);
+        } else if (lastErr) {
+          onToast("error", lastErr.message);
+        }
       } catch (err) {
-        const msg =
-          err instanceof ApiError
-            ? err.message
-            : "Could not load voice sample. Playing browser preview.";
-        onToast("info", msg);
-        speakWithBrowserFallback(
-          `Hi, I'm ${persona.name}. This is how I sound.`,
-          persona,
-          1
-        );
+        if (!(err instanceof DOMException && err.name === "AbortError")) {
+          onToast("error", "Could not load voice sample. Please try again.");
+        }
       } finally {
-        setPreviewLoadingId(null);
+        setPreviewLoadingId((curr) => (curr === persona.id ? null : curr));
       }
     },
-    [onToast, previewPlayingId, speakWithBrowserFallback, stopBrowserSpeech, stopSamplePreview]
+    [
+      getAuthToken,
+      onAuthRequired,
+      onToast,
+      previewPlayingId,
+      speakWithBrowserFallback,
+      stopBrowserSpeech,
+      stopSamplePreview,
+    ]
   );
 
   return {

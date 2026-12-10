@@ -90,4 +90,13 @@ export interface ToastItem {
   message: string;
 }
 
-export type StudioTab = "tts" | "stt" | "history";
+export interface AdminUserRecord {
+  uid: string;
+  email: string;
+  displayName: string;
+  generationCount: number;
+  createdAtMs: number | null;
+  updatedAtMs: number | null;
+}
+
+export type StudioTab = "tts" | "stt" | "history" | "users";

@@ -33,6 +33,11 @@ interface SpeechRecognitionInstance {
 }
 
 interface UseSTTOptions {
+  isAuthenticated: boolean;
+  guestTrialUsed: boolean;
+  getAuthToken: () => Promise<string | null>;
+  onGuestTrialUsed: () => void;
+  onAuthRequired: () => void;
   onToast: (type: "info" | "warning" | "error", message: string) => void;
 }
 
@@ -61,7 +66,14 @@ function getSupportedMimeType(): string {
   return "";
 }
 
-export function useSTT({ onToast }: UseSTTOptions) {
+export function useSTT({
+  isAuthenticated,
+  guestTrialUsed,
+  getAuthToken,
+  onGuestTrialUsed,
+  onAuthRequired,
+  onToast,
+}: UseSTTOptions) {
   const [mode, setMode] = useState<STTMode>("live");
   const [language, setLanguage] = useState("en-US");
   const [finalTranscript, setFinalTranscript] = useState("");
@@ -167,6 +179,11 @@ export function useSTT({ onToast }: UseSTTOptions) {
 
   const transcribeBlob = useCallback(
     async (blob: Blob, mimeType: string) => {
+      if (!isAuthenticated && guestTrialUsed) {
+        onAuthRequired();
+        return;
+      }
+
       if (blob.size > MAX_AUDIO_FILE_BYTES) {
         onToast("error", "Audio file exceeds the 20 MB limit.");
         return;
@@ -184,10 +201,18 @@ export function useSTT({ onToast }: UseSTTOptions) {
           reader.readAsDataURL(blob);
         });
 
+        const authToken = await getAuthToken();
+        const runId = `stt-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
         const transcript = await transcribeAudioFile({
           audioBase64: base64,
           mimeType: mimeType || blob.type || "audio/webm",
+          runId,
+          authToken,
         });
+
+        if (!isAuthenticated) {
+          onGuestTrialUsed();
+        }
 
         if (!transcript) {
           onToast("info", "No speech was detected in this audio.");
@@ -198,6 +223,11 @@ export function useSTT({ onToast }: UseSTTOptions) {
           prev.trim() ? `${prev.trim()}\n\n${transcript}` : transcript
         );
       } catch (err) {
+        if (err instanceof ApiError && (err.code === "AUTH_REQUIRED" || err.status === 401)) {
+          onGuestTrialUsed();
+          onAuthRequired();
+          return;
+        }
         const msg =
           err instanceof ApiError
             ? err.message
@@ -207,12 +237,24 @@ export function useSTT({ onToast }: UseSTTOptions) {
         setIsTranscribing(false);
       }
     },
-    [onToast]
+    [
+      getAuthToken,
+      guestTrialUsed,
+      isAuthenticated,
+      onAuthRequired,
+      onGuestTrialUsed,
+      onToast,
+    ]
   );
 
   const startRecording = useCallback(async () => {
     if (isRecording) {
       stopRecording();
+      return;
+    }
+
+    if (!isAuthenticated && guestTrialUsed) {
+      onAuthRequired();
       return;
     }
 
@@ -244,6 +286,10 @@ export function useSTT({ onToast }: UseSTTOptions) {
           onToast("error", "Could not access microphone.");
         }
         return;
+      }
+
+      if (!isAuthenticated) {
+        onGuestTrialUsed();
       }
 
       timerRef.current = window.setInterval(() => {
@@ -289,7 +335,6 @@ export function useSTT({ onToast }: UseSTTOptions) {
         };
 
         rec.onend = () => {
-          // Auto-restart while the user hasn't pressed stop
           if (isListeningRef.current) {
             try {
               rec.start();
@@ -313,7 +358,6 @@ export function useSTT({ onToast }: UseSTTOptions) {
       return;
     }
 
-    // High-accuracy transcription mode with MediaRecorder
     if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
       onToast("error", "Audio recording is not supported in this browser. Upload an audio file instead.");
       return;
@@ -366,9 +410,13 @@ export function useSTT({ onToast }: UseSTTOptions) {
       stopMeterAndStream();
     }
   }, [
+    guestTrialUsed,
+    isAuthenticated,
     isRecording,
     language,
     mode,
+    onAuthRequired,
+    onGuestTrialUsed,
     onToast,
     startMeter,
     stopMeterAndStream,
@@ -378,13 +426,17 @@ export function useSTT({ onToast }: UseSTTOptions) {
 
   const handleFileUpload = useCallback(
     async (file: File) => {
+      if (!isAuthenticated && guestTrialUsed) {
+        onAuthRequired();
+        return;
+      }
       if (file.size > MAX_AUDIO_FILE_BYTES) {
         onToast("error", "Audio file is larger than 20 MB.");
         return;
       }
       await transcribeBlob(file, file.type || "audio/mpeg");
     },
-    [onToast, transcribeBlob]
+    [guestTrialUsed, isAuthenticated, onAuthRequired, onToast, transcribeBlob]
   );
 
   const clearTranscript = useCallback(() => {

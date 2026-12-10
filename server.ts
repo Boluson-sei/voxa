@@ -1,9 +1,12 @@
 import "dotenv/config";
+import crypto from "crypto";
 import express from "express";
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 import { GoogleGenAI } from "@google/genai";
+import { getApp, getApps, initializeApp } from "firebase-admin/app";
+import { getAuth } from "firebase-admin/auth";
 
 // Keep model IDs in one place at the top of the file so they are easy to change.
 export const TTS_MODEL = "gemini-3.8-flash-lite-tts";
@@ -14,6 +17,139 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 const MAX_STT_BASE64_LENGTH = Math.ceil((20 * 1024 * 1024 * 4) / 3) + 1024; // ~20 MB binary
+const GUEST_TRIAL_COOKIE = "voxa_guest_trial";
+const MAX_GUEST_SAMPLE_PREVIEWS = 12;
+
+// Ephemeral fallback signing key when SESSION_SECRET is unset (never hardcoded, not stored in .env.example).
+const TRIAL_HMAC_SECRET =
+  process.env.SESSION_SECRET?.trim() || crypto.randomBytes(32).toString("hex");
+
+// Load Firebase projectId for ID token verification (requires zero IAM roles).
+function loadFirebaseProjectId(): string | null {
+  try {
+    const configPath = path.resolve(__dirname, "firebase-applet-config.json");
+    if (!fs.existsSync(configPath)) return null;
+    const raw = JSON.parse(fs.readFileSync(configPath, "utf8")) as { projectId?: string };
+    if (!raw.projectId || raw.projectId === "remixed-project-id") return null;
+    return raw.projectId;
+  } catch {
+    return null;
+  }
+}
+
+const firebaseProjectId = loadFirebaseProjectId();
+const adminAuth = firebaseProjectId
+  ? getAuth(
+      getApps().length
+        ? getApp()
+        : initializeApp({ projectId: firebaseProjectId })
+    )
+  : null;
+
+interface GuestTrialState {
+  activeRunId: string | null;
+  trialUsed: boolean;
+  sampleCount: number;
+}
+
+function parseCookies(header: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!header) return out;
+  for (const part of header.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (key) out[key] = decodeURIComponent(val);
+  }
+  return out;
+}
+
+function signTrialState(state: GuestTrialState): string {
+  const payload = Buffer.from(JSON.stringify(state)).toString("base64url");
+  const sig = crypto
+    .createHmac("sha256", TRIAL_HMAC_SECRET)
+    .update(payload)
+    .digest("base64url");
+  return `${payload}.${sig}`;
+}
+
+function verifyTrialCookie(req: express.Request): GuestTrialState {
+  const defaultState: GuestTrialState = {
+    activeRunId: null,
+    trialUsed: false,
+    sampleCount: 0,
+  };
+  try {
+    const cookies = parseCookies(req.headers.cookie);
+    const raw = cookies[GUEST_TRIAL_COOKIE];
+    if (!raw) return defaultState;
+    const dotIdx = raw.indexOf(".");
+    if (dotIdx <= 0) return defaultState;
+    const payload = raw.slice(0, dotIdx);
+    const sig = raw.slice(dotIdx + 1);
+    const expectedSig = crypto
+      .createHmac("sha256", TRIAL_HMAC_SECRET)
+      .update(payload)
+      .digest("base64url");
+
+    const sigBuf = Buffer.from(sig);
+    const expBuf = Buffer.from(expectedSig);
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+      return defaultState;
+    }
+
+    const parsed = JSON.parse(
+      Buffer.from(payload, "base64url").toString("utf8")
+    ) as Partial<GuestTrialState>;
+    return {
+      activeRunId: typeof parsed.activeRunId === "string" ? parsed.activeRunId : null,
+      trialUsed: Boolean(parsed.trialUsed),
+      sampleCount: typeof parsed.sampleCount === "number" ? parsed.sampleCount : 0,
+    };
+  } catch {
+    return defaultState;
+  }
+}
+
+function writeTrialCookie(req: express.Request, res: express.Response, state: GuestTrialState) {
+  const token = signTrialState(state);
+  const isHttps =
+    req.secure ||
+    req.headers["x-forwarded-proto"] === "https";
+  const maxAge = 60 * 60 * 24 * 365; // 1 year
+  const attrs = [
+    `${GUEST_TRIAL_COOKIE}=${encodeURIComponent(token)}`,
+    "Path=/",
+    `Max-Age=${maxAge}`,
+    "HttpOnly",
+    isHttps ? "SameSite=None; Secure; Partitioned" : "SameSite=Lax",
+  ];
+  res.setHeader("Set-Cookie", attrs.join("; "));
+}
+
+interface VerifiedUser {
+  uid: string;
+  email: string | null;
+}
+
+async function verifyBearerUser(req: express.Request): Promise<VerifiedUser | null> {
+  if (!adminAuth) return null;
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith("Bearer ")) return null;
+  const idToken = authHeader.slice(7).trim();
+  if (!idToken) return null;
+  try {
+    const decoded = await adminAuth.verifyIdToken(idToken);
+    if (!decoded.uid) return null;
+    return {
+      uid: decoded.uid,
+      email: decoded.email ?? null,
+    };
+  } catch {
+    return null;
+  }
+}
 
 // Shared Gemini clients (created once at module scope).
 function getApiKey(): string | undefined {
@@ -101,6 +237,9 @@ function classifyGeminiError(err: unknown): { status: number; code: string; mess
   };
 }
 
+const sampleTtsCache = new Map<string, { audioBase64: string; mimeType: string }>();
+const MAX_SAMPLE_CACHE_ENTRIES = 160;
+
 async function startServer() {
   const app = express();
   app.set("trust proxy", true);
@@ -114,6 +253,26 @@ async function startServer() {
     });
   });
 
+  app.get("/api/trial-status", async (req, res) => {
+    const user = await verifyBearerUser(req);
+    if (user) {
+      return res.json({
+        authenticated: true,
+        email: user.email,
+        trialUsed: false,
+        remainingFreeRuns: null,
+      });
+    }
+    const state = verifyTrialCookie(req);
+    const used = state.trialUsed || Boolean(state.activeRunId);
+    return res.json({
+      authenticated: false,
+      email: null,
+      trialUsed: used,
+      remainingFreeRuns: used ? 0 : 1,
+    });
+  });
+
   app.post("/api/tts", express.json({ limit: "1mb" }), async (req, res) => {
     if (!ttsAi) {
       return res.status(503).json({
@@ -122,10 +281,13 @@ async function startServer() {
       });
     }
 
-    const { text, baseVoice, style } = (req.body ?? {}) as {
+    const { text, baseVoice, style, runId, isSample, isFinalChunk } = (req.body ?? {}) as {
       text?: unknown;
       baseVoice?: unknown;
       style?: unknown;
+      runId?: unknown;
+      isSample?: unknown;
+      isFinalChunk?: unknown;
     };
 
     if (typeof text !== "string" || !text.trim()) {
@@ -149,11 +311,70 @@ async function startServer() {
       });
     }
 
+    const user = await verifyBearerUser(req);
+    const sampleRequest = isSample === true && text.length <= 140;
+    const cleanRunId =
+      typeof runId === "string" && runId.trim() ? runId.trim().slice(0, 64) : "default-run";
+    const guestState = verifyTrialCookie(req);
+
+    if (!user) {
+      if (sampleRequest) {
+        if (guestState.sampleCount >= MAX_GUEST_SAMPLE_PREVIEWS) {
+          return res.status(401).json({
+            error: "AUTH_REQUIRED",
+            message: "Sign in with your Gmail account to keep auditioning and generating voices for free.",
+          });
+        }
+      } else {
+        const isSameActiveRun =
+          !guestState.trialUsed &&
+          guestState.activeRunId !== null &&
+          guestState.activeRunId === cleanRunId;
+        const canStartFirstRun =
+          !guestState.trialUsed && guestState.activeRunId === null;
+
+        if (!canStartFirstRun && !isSameActiveRun) {
+          if (!guestState.trialUsed && guestState.activeRunId !== null) {
+            writeTrialCookie(req, res, { ...guestState, trialUsed: true });
+          }
+          return res.status(401).json({
+            error: "AUTH_REQUIRED",
+            message: "You have used your 1 free guest run. Sign in with Gmail to continue using Voxa for free.",
+          });
+        }
+      }
+    }
+
+    const cleanVoice = baseVoice.trim();
     const cleanStyle = typeof style === "string" ? style.trim().slice(0, 500) : "";
+    const isShortSample = text.length <= 200;
+    const sampleCacheKey = isShortSample
+      ? `${TTS_MODEL}|${cleanVoice}|${cleanStyle}|${text}`
+      : "";
+
+    if (sampleCacheKey && sampleTtsCache.has(sampleCacheKey)) {
+      if (!user) {
+        if (sampleRequest) {
+          writeTrialCookie(req, res, {
+            ...guestState,
+            sampleCount: guestState.sampleCount + 1,
+          });
+        } else {
+          writeTrialCookie(req, res, {
+            ...guestState,
+            activeRunId: cleanRunId,
+            trialUsed: isFinalChunk === true ? true : guestState.trialUsed,
+          });
+        }
+      }
+      return res.json(sampleTtsCache.get(sampleCacheKey));
+    }
 
     let clientAborted = false;
-    req.on("close", () => {
-      clientAborted = true;
+    res.on("close", () => {
+      if (!res.writableFinished) {
+        clientAborted = true;
+      }
     });
 
     try {
@@ -174,7 +395,7 @@ async function startServer() {
           responseModalities: ["AUDIO"],
           speechConfig: {
             voiceConfig: {
-              prebuiltVoiceConfig: { voiceName: baseVoice.trim() },
+              prebuiltVoiceConfig: { voiceName: cleanVoice },
             },
           },
         },
@@ -199,12 +420,38 @@ async function startServer() {
         });
       }
 
-      return res.json({
+      const payload = {
         audioBase64: inlineData.data,
         mimeType: inlineData.mimeType || "audio/wav",
-      });
+      };
+
+      if (sampleCacheKey) {
+        if (sampleTtsCache.size >= MAX_SAMPLE_CACHE_ENTRIES) {
+          const oldestKey = sampleTtsCache.keys().next().value;
+          if (oldestKey) sampleTtsCache.delete(oldestKey);
+        }
+        sampleTtsCache.set(sampleCacheKey, payload);
+      }
+
+      if (!user) {
+        if (sampleRequest) {
+          writeTrialCookie(req, res, {
+            ...guestState,
+            sampleCount: guestState.sampleCount + 1,
+          });
+        } else {
+          writeTrialCookie(req, res, {
+            ...guestState,
+            activeRunId: cleanRunId,
+            trialUsed: isFinalChunk === true ? true : guestState.trialUsed,
+          });
+        }
+      }
+
+      return res.json(payload);
     } catch (err) {
       if (clientAborted) return;
+      console.error("[/api/tts] error:", err);
       const mapped = classifyGeminiError(err);
       return res.status(mapped.status).json({
         error: mapped.code,
@@ -221,9 +468,10 @@ async function startServer() {
       });
     }
 
-    const { audioBase64, mimeType } = (req.body ?? {}) as {
+    const { audioBase64, mimeType, runId } = (req.body ?? {}) as {
       audioBase64?: unknown;
       mimeType?: unknown;
+      runId?: unknown;
     };
 
     if (typeof audioBase64 !== "string" || !audioBase64.trim()) {
@@ -238,6 +486,17 @@ async function startServer() {
         error: "FILE_TOO_LARGE",
         message: "Audio file exceeds the 20 MB limit.",
       });
+    }
+
+    const user = await verifyBearerUser(req);
+    const guestState = verifyTrialCookie(req);
+    if (!user) {
+      if (guestState.trialUsed || guestState.activeRunId !== null) {
+        return res.status(401).json({
+          error: "AUTH_REQUIRED",
+          message: "You have used your 1 free guest run. Sign in with Gmail to continue using Voxa for free.",
+        });
+      }
     }
 
     const safeMime =
@@ -262,6 +521,16 @@ async function startServer() {
           ],
         },
       });
+
+      if (!user) {
+        const cleanRunId =
+          typeof runId === "string" && runId.trim() ? runId.trim().slice(0, 64) : "stt-run";
+        writeTrialCookie(req, res, {
+          ...guestState,
+          activeRunId: cleanRunId,
+          trialUsed: true,
+        });
+      }
 
       const transcript = (response.text ?? "").trim();
       return res.json({ transcript });

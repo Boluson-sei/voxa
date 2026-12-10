@@ -5,6 +5,7 @@ import {
   Copy,
   Download,
   FileAudio,
+  Loader2,
   Mic,
   Square,
   Trash2,
@@ -14,13 +15,28 @@ import React, { useRef, useState } from "react";
 import { LANGUAGE_OPTIONS, MAX_TEXT_LENGTH } from "../constants/voices";
 import { STTMode, useSTT } from "../hooks/useSTT";
 import { formatDuration } from "../utils/audio";
+import { GoogleLogoIcon } from "./Overlays";
 
 interface VoiceToTextTabProps {
+  isAuthenticated: boolean;
+  guestTrialUsed: boolean;
+  signingIn: boolean;
+  getAuthToken: () => Promise<string | null>;
+  onGuestTrialUsed: () => void;
+  onAuthRequired: () => void;
+  onSignInWithGmail: () => Promise<boolean>;
   onSendToTTS: (text: string) => void;
   onToast: (type: "info" | "warning" | "error", message: string) => void;
 }
 
 export const VoiceToTextTab: React.FC<VoiceToTextTabProps> = ({
+  isAuthenticated,
+  guestTrialUsed,
+  signingIn,
+  getAuthToken,
+  onGuestTrialUsed,
+  onAuthRequired,
+  onSignInWithGmail,
   onSendToTTS,
   onToast,
 }) => {
@@ -42,13 +58,21 @@ export const VoiceToTextTab: React.FC<VoiceToTextTabProps> = ({
     stopRecording,
     handleFileUpload,
     clearTranscript,
-  } = useSTT({ onToast });
+  } = useSTT({
+    isAuthenticated,
+    guestTrialUsed,
+    getAuthToken,
+    onGuestTrialUsed,
+    onAuthRequired,
+    onToast,
+  });
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [copied, setCopied] = useState(false);
 
   const sttLanguages = LANGUAGE_OPTIONS.filter((l) => l.sttSupported);
   const fullText = finalTranscript;
+  const trialBlocked = !isAuthenticated && guestTrialUsed;
 
   const handleModeSwitch = (nextMode: STTMode) => {
     if (isRecording) stopRecording();
@@ -158,6 +182,38 @@ export const VoiceToTextTab: React.FC<VoiceToTextTabProps> = ({
         </div>
 
         <div className="flex flex-col items-center justify-center text-center p-6 sm:p-8 gap-5 flex-1">
+          {trialBlocked ? (
+            <div className="w-full rounded-[8px] border border-[var(--signal)]/50 bg-[var(--panel)] p-4 text-left space-y-3">
+              <div className="space-y-1">
+                <p className="font-mono text-[11px] uppercase tracking-wider text-[var(--signal)]">
+                  Free guest session claimed
+                </p>
+                <p className="text-xs leading-relaxed text-[var(--muted)]">
+                  Sign in with your Gmail account to continue dictating and transcribing audio for free.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={signingIn}
+                onClick={onSignInWithGmail}
+                className="inline-flex h-10 w-full items-center justify-center gap-2 rounded-[8px] bg-[var(--accent)] px-4 text-xs font-semibold text-[var(--accent-ink)] transition-opacity hover:opacity-90 disabled:opacity-50"
+              >
+                {signingIn ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <GoogleLogoIcon className="h-4 w-4" />
+                )}
+                <span>{signingIn ? "Signing in…" : "Sign in with Gmail"}</span>
+              </button>
+            </div>
+          ) : (
+            !isAuthenticated && (
+              <p className="w-full rounded-[8px] border border-[var(--border)] bg-[var(--panel)] px-3 py-2 font-mono text-[11px] text-[var(--muted)] text-left">
+                1 free guest run available · Gmail login unlocks unlimited free use
+              </p>
+            )
+          )}
+
           {mode === "live" && !liveSupported && (
             <div className="w-full rounded-[8px] border border-[var(--warning)]/40 bg-[var(--panel)] p-3 text-xs text-[var(--text)] text-left">
               Live dictation is unavailable in this browser. Switch to{" "}

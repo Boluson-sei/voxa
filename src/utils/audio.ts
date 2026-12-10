@@ -276,7 +276,9 @@ export function buildStyleInstruction(
   languageCode: string,
   styleNotes: string
 ): string {
-  const parts: string[] = [persona.style];
+  const parts: string[] = [
+    `Perform in character as ${persona.name}, ${persona.style}`,
+  ];
 
   if (speed <= 0.85) {
     parts.push("spoken at a slow, unhurried pace");

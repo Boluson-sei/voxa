@@ -1,0 +1,111 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user account profile for signed-in Gmail users tracking usage count.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID matching the document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified Google/Gmail email address.",
+          "minLength": 3,
+          "maxLength": 320
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Display name from Google profile.",
+          "minLength": 0,
+          "maxLength": 120
+        },
+        "generationCount": {
+          "type": "integer",
+          "description": "Total audio generations performed while signed in."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-activity timestamp."
+        }
+      },
+      "required": ["uid", "email", "displayName", "generationCount", "createdAt", "updatedAt"]
+    },
+    "GenerationEntry": {
+      "title": "GenerationEntry",
+      "description": "Saved speech generation metadata owned by a signed-in user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Owner Firebase UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "voiceId": {
+          "type": "string",
+          "description": "Persona ID used.",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-z0-9\\-]+$"
+        },
+        "voiceName": {
+          "type": "string",
+          "description": "Persona display name.",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "characters": {
+          "type": "integer",
+          "description": "Input character count (1 to 20000)."
+        },
+        "durationSeconds": {
+          "type": "number",
+          "description": "Output audio duration in seconds."
+        },
+        "textPreview": {
+          "type": "string",
+          "description": "Short excerpt of the generated text.",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "voiceId",
+        "voiceName",
+        "characters",
+        "durationSeconds",
+        "textPreview",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profile documents strictly scoped to the owning verified Google user."
+    },
+    "/users/{userId}/generations/{generationId}": {
+      "schema": { "$ref": "#/entities/GenerationEntry" },
+      "description": "Generation metadata history scoped to the owning user."
+    }
+  }
+}

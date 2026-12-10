@@ -2,6 +2,7 @@ import {
   ChevronDown,
   ClipboardPaste,
   FileText,
+  Loader2,
   Sparkles,
   Trash2,
   Upload,
@@ -16,7 +17,7 @@ import {
 import { GenerationProgress, GenerationReceipt, VoicePersona } from "../types/voxa";
 import { estimateSpeechSeconds, formatEstimateLabel } from "../utils/audio";
 import { AudioPlayer } from "./AudioPlayer";
-import { ModalSheet } from "./Overlays";
+import { GoogleLogoIcon, ModalSheet } from "./Overlays";
 import { ReceiptCard } from "./ReceiptCard";
 import { VoicePicker } from "./VoicePicker";
 
@@ -38,6 +39,10 @@ interface TextToVoiceTabProps {
   previewLoadingId: string | null;
   previewPlayingId: string | null;
   browserSpeaking: boolean;
+  isAuthenticated: boolean;
+  guestTrialUsed: boolean;
+  signingIn: boolean;
+  onSignInWithGmail: () => Promise<boolean>;
   onGenerate: () => void;
   onCancel: () => void;
   onPlaySample: (persona: VoicePersona) => void;
@@ -64,6 +69,10 @@ export const TextToVoiceTab: React.FC<TextToVoiceTabProps> = ({
   previewLoadingId,
   previewPlayingId,
   browserSpeaking,
+  isAuthenticated,
+  guestTrialUsed,
+  signingIn,
+  onSignInWithGmail,
   onGenerate,
   onCancel,
   onPlaySample,
@@ -356,9 +365,36 @@ export const TextToVoiceTab: React.FC<TextToVoiceTabProps> = ({
           </div>
         </div>
 
+        {/* Trial Status Notice when guest run is claimed */}
+        {!isAuthenticated && guestTrialUsed && (
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-t border-[var(--border)] bg-[var(--panel-2)] px-4 py-3">
+            <div className="space-y-0.5 min-w-0">
+              <p className="font-mono text-[11px] uppercase tracking-wider text-[var(--signal)]">
+                Free guest run claimed
+              </p>
+              <p className="text-xs text-[var(--muted)] leading-relaxed">
+                Sign in with your Gmail account to continue generating and downloading WAV files for free.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={signingIn}
+              onClick={onSignInWithGmail}
+              className="inline-flex h-9 items-center justify-center gap-2 rounded-[8px] border border-[var(--border-strong)] bg-[var(--panel)] px-3.5 text-xs font-medium text-[var(--text)] transition-colors hover:border-[var(--signal)] disabled:opacity-50 whitespace-nowrap shrink-0"
+            >
+              {signingIn ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <GoogleLogoIcon className="h-3.5 w-3.5 shrink-0" />
+              )}
+              <span>{signingIn ? "Signing in…" : "Sign in with Gmail"}</span>
+            </button>
+          </div>
+        )}
+
         {/* Execution Action Bar */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border)] bg-[var(--panel)] px-4 py-3.5">
-          <div className="flex items-center gap-2 text-xs text-[var(--muted)]">
+          <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--muted)]">
             <span
               className="h-2 w-2 rounded-[2px] bg-[var(--signal)] shrink-0"
               aria-hidden="true"
@@ -372,17 +408,40 @@ export const TextToVoiceTab: React.FC<TextToVoiceTabProps> = ({
             <span className="hidden sm:inline font-mono text-[11px]">
               · Ctrl/Cmd+Enter
             </span>
+            {!isAuthenticated && !guestTrialUsed && (
+              <span className="font-mono text-[11px] text-[var(--signal)]">
+                · 1 free guest run
+              </span>
+            )}
           </div>
 
-          <button
-            type="button"
-            onClick={onGenerate}
-            disabled={isGenerating}
-            className="inline-flex h-11 items-center justify-center gap-2 rounded-[8px] bg-[var(--accent)] px-5 text-xs sm:text-sm font-semibold text-[var(--accent-ink)] transition-opacity hover:opacity-90 disabled:opacity-50 whitespace-nowrap shrink-0 w-full sm:w-auto"
-          >
-            <Sparkles className="h-4 w-4" />
-            {isGenerating ? "Generating voice…" : "Generate voice"}
-          </button>
+          {!isAuthenticated && guestTrialUsed ? (
+            <button
+              type="button"
+              onClick={onSignInWithGmail}
+              disabled={signingIn}
+              className="inline-flex h-11 items-center justify-center gap-2 rounded-[8px] bg-[var(--accent)] px-5 text-xs sm:text-sm font-semibold text-[var(--accent-ink)] transition-opacity hover:opacity-90 disabled:opacity-50 whitespace-nowrap shrink-0 w-full sm:w-auto"
+            >
+              {signingIn ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <GoogleLogoIcon className="h-4 w-4" />
+              )}
+              <span>
+                {signingIn ? "Signing in…" : "Sign in with Gmail to continue"}
+              </span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={onGenerate}
+              disabled={isGenerating}
+              className="inline-flex h-11 items-center justify-center gap-2 rounded-[8px] bg-[var(--accent)] px-5 text-xs sm:text-sm font-semibold text-[var(--accent-ink)] transition-opacity hover:opacity-90 disabled:opacity-50 whitespace-nowrap shrink-0 w-full sm:w-auto"
+            >
+              <Sparkles className="h-4 w-4" />
+              {isGenerating ? "Generating voice…" : "Generate voice"}
+            </button>
+          )}
         </div>
 
         {/* Receipt & Audio Player */}

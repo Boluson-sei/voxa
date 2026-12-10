@@ -67,11 +67,11 @@ const HOW_STEPS = [
 const FAQ_ITEMS = [
   {
     q: "Is it free?",
-    a: "Yes. Voxa is free to use with no account or sign-up required. Generation uses the configured Gemini API quota, and if the quota is busy, Voxa automatically retries or offers browser voice playback.",
+    a: "Yes. You get 1 free guest session with no sign-up required, and after that you can sign in with your Gmail account to continue generating voices, downloading WAV files, and transcribing audio for free.",
   },
   {
     q: "Is my text stored?",
-    a: "Voxa does not store your scripts, transcripts, or audio on any server. Your text is sent to Google's Gemini API solely to generate speech or transcribe audio, and your recent 20-item history lives only in your browser's localStorage.",
+    a: "Voxa does not store your full scripts or audio files on our server. Your text is sent to Google's Gemini API solely to generate speech or transcribe audio, and your recent 20-item script history lives in your browser's localStorage.",
   },
   {
     q: "What is the character limit?",

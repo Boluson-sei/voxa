@@ -1,7 +1,28 @@
-import { AlertCircle, AlertTriangle, Info, X } from "lucide-react";
+import { AlertCircle, AlertTriangle, Info, Loader2, X } from "lucide-react";
 import React, { useEffect } from "react";
 import { LANGUAGE_OPTIONS, VOICE_PERSONAS } from "../constants/voices";
 import { ThemePreference, ToastItem, VoxaSettings } from "../types/voxa";
+
+export const GoogleLogoIcon: React.FC<{ className?: string }> = ({ className = "h-4 w-4" }) => (
+  <svg viewBox="0 0 24 24" className={className} aria-hidden="true">
+    <path
+      fill="#EA4335"
+      d="M12 10.2v3.9h5.45c-.24 1.25-.96 2.31-2.04 3.02l3.3 2.56c1.92-1.77 3.03-4.38 3.03-7.48 0-.72-.06-1.41-.19-2.08H12z"
+    />
+    <path
+      fill="#4285F4"
+      d="M12 22c2.75 0 5.06-.91 6.74-2.46l-3.3-2.56c-.91.61-2.08.98-3.44.98-2.64 0-4.88-1.78-5.68-4.18H2.91v2.63C4.58 19.72 8.03 22 12 22z"
+    />
+    <path
+      fill="#FBBC05"
+      d="M6.32 13.78A5.99 5.99 0 0 1 6 12c0-.62.11-1.22.32-1.78V7.59H2.91A9.99 9.99 0 0 0 2 12c0 1.61.39 3.14 1.07 4.41l3.25-2.63z"
+    />
+    <path
+      fill="#34A853"
+      d="M12 6.04c1.5 0 2.84.52 3.9 1.53l2.92-2.92C17.05 2.99 14.74 2 12 2 8.03 2 4.58 4.28 2.91 7.59l3.41 2.63C7.12 7.82 9.36 6.04 12 6.04z"
+    />
+  </svg>
+);
 
 export const ToastContainer: React.FC<{
   toasts: ToastItem[];
@@ -112,6 +133,68 @@ export const ModalSheet: React.FC<{
         {children}
       </div>
     </div>
+  );
+};
+
+export const GmailAuthModal: React.FC<{
+  open: boolean;
+  signingIn: boolean;
+  onSignIn: () => Promise<boolean>;
+  onClose: () => void;
+}> = ({ open, signingIn, onSignIn, onClose }) => {
+  return (
+    <ModalSheet
+      open={open}
+      title="Continue for free with Gmail"
+      onClose={onClose}
+    >
+      <div className="space-y-4">
+        <p className="text-sm leading-relaxed text-[var(--muted)]">
+          You have used your <strong className="text-[var(--text)]">1 free guest session</strong>. Sign in with your Gmail account to continue generating voices, downloading WAV files, and transcribing audio for free.
+        </p>
+
+        <dl className="divide-y divide-[var(--border)] rounded-[8px] border border-[var(--border)] bg-[var(--panel-2)] px-3.5 font-mono text-xs">
+          <div className="flex items-center justify-between py-2">
+            <dt className="text-[var(--muted)]">Price after login</dt>
+            <dd className="text-[var(--signal)]">Free · $0</dd>
+          </div>
+          <div className="flex items-center justify-between py-2">
+            <dt className="text-[var(--muted)]">Voice roster</dt>
+            <dd className="text-[var(--text)]">All 64 personas</dd>
+          </div>
+          <div className="flex items-center justify-between py-2">
+            <dt className="text-[var(--muted)]">Max submission</dt>
+            <dd className="text-[var(--text)]">20,000 chars · WAV</dd>
+          </div>
+        </dl>
+
+        <div className="flex flex-col sm:flex-row items-center justify-end gap-2 pt-1">
+          <button
+            type="button"
+            onClick={onClose}
+            className="h-10 w-full sm:w-auto rounded-[8px] border border-[var(--border)] bg-[var(--panel-2)] px-4 text-xs font-medium text-[var(--text)]"
+          >
+            Not now
+          </button>
+          <button
+            type="button"
+            disabled={signingIn}
+            onClick={async () => {
+              const ok = await onSignIn();
+              if (ok) onClose();
+            }}
+            className="inline-flex h-10 w-full sm:w-auto items-center justify-center gap-2 rounded-[8px] bg-[var(--accent)] px-5 text-xs font-semibold text-[var(--accent-ink)] transition-opacity hover:opacity-90 disabled:opacity-50"
+          >
+            {signingIn ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <GoogleLogoIcon className="h-4 w-4" />
+            )}
+            <span>{signingIn ? "Signing in…" : "Sign in with Gmail"}</span>
+          </button>
+        </div>
+      </div>
+    </ModalSheet>
   );
 };
 
