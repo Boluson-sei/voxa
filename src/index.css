@@ -1,0 +1,211 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+/*
+ * Rooq-inspired Obsidian, Bone-Platinum & Burnished Amber design tokens.
+ * Zero generic cyan/purple AI gradients; crisp architectural contrast.
+ */
+:root {
+  --bg: #08090A;
+  --panel: #0F1114;
+  --panel-2: #16191D;
+  --border: #23272D;
+  --border-strong: #343A43;
+  --text: #F2F0EC;
+  --muted: #8B9098;
+  --accent: #EAE6DF;
+  --accent-ink: #08090A;
+  --accent-soft: rgba(234, 230, 223, 0.08);
+  --signal: #E2A857;
+  --signal-soft: rgba(226, 168, 87, 0.14);
+  --danger: #E5535B;
+  --warning: #E2A857;
+  color-scheme: dark;
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not(.dark) {
+    --bg: #F5F4F0;
+    --panel: #FFFFFF;
+    --panel-2: #ECEAE4;
+    --border: #DCD9D0;
+    --border-strong: #C2BEB3;
+    --text: #111315;
+    --muted: #62666D;
+    --accent: #111315;
+    --accent-ink: #F5F4F0;
+    --accent-soft: rgba(17, 19, 21, 0.06);
+    --signal: #B87414;
+    --signal-soft: rgba(184, 116, 20, 0.12);
+    --danger: #C9303B;
+    --warning: #B87414;
+    color-scheme: light;
+  }
+}
+
+:root.light {
+  --bg: #F5F4F0;
+  --panel: #FFFFFF;
+  --panel-2: #ECEAE4;
+  --border: #DCD9D0;
+  --border-strong: #C2BEB3;
+  --text: #111315;
+  --muted: #62666D;
+  --accent: #111315;
+  --accent-ink: #F5F4F0;
+  --accent-soft: rgba(17, 19, 21, 0.06);
+  --signal: #B87414;
+  --signal-soft: rgba(184, 116, 20, 0.12);
+  --danger: #C9303B;
+  --warning: #B87414;
+  color-scheme: light;
+}
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+    font-family: "Plus Jakarta Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    font-size: 15px;
+    background-color: var(--bg);
+    color: var(--text);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  body {
+    background-color: var(--bg);
+    color: var(--text);
+    min-height: 100vh;
+    overflow-x: hidden;
+  }
+
+  .font-display {
+    font-family: "Bricolage Grotesque", "Plus Jakarta Sans", system-ui, sans-serif;
+  }
+
+  .font-mono {
+    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--signal);
+    outline-offset: 2px;
+  }
+}
+
+/* Architectural hairline grid backdrop behind hero */
+.voxa-grid-bg {
+  background-image:
+    linear-gradient(to right, var(--border) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--border) 1px, transparent 1px);
+  background-size: 48px 48px;
+  mask-image: radial-gradient(ellipse 75% 85% at 50% 10%, #000 10%, transparent 80%);
+  -webkit-mask-image: radial-gradient(ellipse 75% 85% at 50% 10%, #000 10%, transparent 80%);
+}
+
+/* Selected voice focus indicator */
+.voxa-selected-glow {
+  border-color: var(--signal) !important;
+  box-shadow: 0 0 0 1px var(--signal), 0 0 20px var(--signal-soft);
+}
+
+/* Masked dots shimmer while loading/generating */
+@keyframes voxa-shimmer {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+.voxa-shimmer {
+  background: linear-gradient(
+    90deg,
+    var(--panel-2) 25%,
+    var(--signal-soft) 50%,
+    var(--panel-2) 75%
+  );
+  background-size: 200% 100%;
+  animation: voxa-shimmer 1.6s ease-in-out infinite;
+}
+
+/* Pulsing mic ring */
+@keyframes voxa-mic-pulse {
+  0% {
+    transform: scale(1);
+    opacity: 0.65;
+  }
+  70% {
+    transform: scale(1.36);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.36);
+    opacity: 0;
+  }
+}
+
+.voxa-mic-ring {
+  animation: voxa-mic-pulse 1.8s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+/* Range slider styling */
+input[type="range"].voxa-range {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type="range"].voxa-range::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 2px;
+  background: var(--border-strong);
+}
+
+input[type="range"].voxa-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  background: var(--signal);
+  border: 2px solid var(--panel);
+  margin-top: -5px;
+  transition: transform 150ms ease;
+}
+
+input[type="range"].voxa-range::-webkit-slider-thumb:hover {
+  transform: scale(1.12);
+}
+
+input[type="range"].voxa-range::-moz-range-track {
+  height: 4px;
+  border-radius: 2px;
+  background: var(--border-strong);
+}
+
+input[type="range"].voxa-range::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  background: var(--signal);
+  border: 2px solid var(--panel);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .voxa-shimmer,
+  .voxa-mic-ring {
+    animation: none !important;
+  }
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+  }
+}

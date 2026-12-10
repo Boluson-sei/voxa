@@ -1,0 +1,6 @@
+{
+  "name": "Voxa",
+  "description": "Free text-to-speech and speech-to-text studio with 64 voice personas, up to 20,000 characters per generation, and browser-local history.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

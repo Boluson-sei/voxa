@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Voxa — Free Text-to-Speech & Speech-to-Text Studio</title>
+    <meta name="description" content="Convert up to 20,000 characters of text into natural speech across 64 voice personas, or transcribe speech to text. Free, no sign-up." />
+    <meta property="og:title" content="Voxa — Free Text-to-Speech & Speech-to-Text Studio" />
+    <meta property="og:description" content="Convert up to 20,000 characters of text into natural speech across 64 voice personas, or transcribe speech to text. Free, no sign-up." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem('voxa_settings_v1');
+          var theme = saved ? JSON.parse(saved).theme : 'system';
+          var isLight =
+            theme === 'light' ||
+            (theme !== 'dark' &&
+              window.matchMedia &&
+              window.matchMedia('(prefers-color-scheme: light)').matches);
+          var root = document.documentElement;
+          root.classList.toggle('dark', !isLight);
+          root.classList.toggle('light', isLight);
+        } catch (e) {}
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
+
