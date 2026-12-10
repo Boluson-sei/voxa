@@ -164,10 +164,14 @@ export async function transcribeAudioFile(params: {
   };
 
   if (!res.ok) {
+    const fallbackMsg =
+      res.status === 413
+        ? "Audio upload exceeds the serverless size limit (~3 MB). Record a shorter clip or upload a smaller MP3."
+        : "Audio transcription failed.";
     throw new ApiError(
       res.status,
-      payload.error || "STT_ERROR",
-      payload.message || "Audio transcription failed."
+      payload.error || (res.status === 413 ? "FILE_TOO_LARGE" : "STT_ERROR"),
+      payload.message || fallbackMsg
     );
   }
 
