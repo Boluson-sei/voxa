@@ -1,4 +1,3 @@
-import "dotenv/config";
 import crypto from "crypto";
 import fs from "fs";
 import type { IncomingMessage, ServerResponse } from "http";
@@ -6,14 +5,11 @@ import path from "path";
 import { fileURLToPath } from "url";
 import { GoogleGenAI } from "@google/genai";
 import { getApp, getApps, initializeApp } from "firebase-admin/app";
-import { getAuth } from "firebase-admin/auth";
+import { getAuth, type Auth as AdminAuth } from "firebase-admin/auth";
 
 export const TTS_MODEL = "gemini-3.8-flash-lite-tts";
 export const TTS_FALLBACK_MODEL = "gemini-3.8-flash-tts";
 export const STT_MODEL = "gemini-3.5-transcribe";
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
 
 const MAX_STT_BASE64_LENGTH = Math.ceil((20 * 1024 * 1024 * 4) / 3) + 1024;
 const GUEST_TRIAL_COOKIE = "voxa_guest_trial";
@@ -24,7 +20,19 @@ export type NodeLikeRequest = IncomingMessage & {
   secure?: boolean;
 };
 
-function sendJson(res: ServerResponse, status: number, payload: unknown): void {
+function getBaseDir(): string {
+  try {
+    if (typeof import.meta !== "undefined" && typeof import.meta.url === "string") {
+      return path.dirname(fileURLToPath(import.meta.url));
+    }
+  } catch {
+    // Fall back to process.cwd() in CJS-bundled environments
+  }
+  return process.cwd();
+}
+
+export function sendJson(res: ServerResponse, status: number, payload: unknown): void {
+  if (res.writableEnded) return;
   res.statusCode = status;
   res.setHeader("Content-Type", "application/json; charset=utf-8");
   res.end(JSON.stringify(payload));
@@ -92,16 +100,23 @@ async function readJsonBody(
   });
 }
 
+let cachedProjectId: string | null | undefined;
 function loadFirebaseProjectId(): string | null {
+  if (cachedProjectId !== undefined) return cachedProjectId;
+
   const envId =
     process.env.FIREBASE_PROJECT_ID?.trim() ||
     process.env.VITE_FIREBASE_PROJECT_ID?.trim();
-  if (envId && envId !== "remixed-project-id") return envId;
+  if (envId && envId !== "remixed-project-id") {
+    cachedProjectId = envId;
+    return cachedProjectId;
+  }
 
+  const baseDir = getBaseDir();
   const candidates = [
     path.resolve(process.cwd(), "firebase-applet-config.json"),
-    path.resolve(__dirname, "..", "firebase-applet-config.json"),
-    path.resolve(__dirname, "firebase-applet-config.json"),
+    path.resolve(baseDir, "..", "firebase-applet-config.json"),
+    path.resolve(baseDir, "firebase-applet-config.json"),
   ];
 
   for (const configPath of candidates) {
@@ -111,32 +126,42 @@ function loadFirebaseProjectId(): string | null {
         projectId?: string;
       };
       if (raw.projectId && raw.projectId !== "remixed-project-id") {
-        return raw.projectId;
+        cachedProjectId = raw.projectId;
+        return cachedProjectId;
       }
     } catch {
       // Continue checking candidates
     }
   }
+  cachedProjectId = null;
   return null;
 }
 
-const firebaseProjectId = loadFirebaseProjectId();
-const adminAuth = firebaseProjectId
-  ? getAuth(
-      getApps().length
-        ? getApp()
-        : initializeApp({ projectId: firebaseProjectId })
-    )
-  : null;
+let cachedAdminAuth: AdminAuth | null | undefined;
+function getAdminAuth(): AdminAuth | null {
+  if (cachedAdminAuth !== undefined) return cachedAdminAuth;
+  const projectId = loadFirebaseProjectId();
+  if (!projectId) {
+    cachedAdminAuth = null;
+    return null;
+  }
+  try {
+    const app = getApps().length ? getApp() : initializeApp({ projectId });
+    cachedAdminAuth = getAuth(app);
+  } catch (err) {
+    console.error("[voxaApi] Failed to initialize Firebase Admin Auth:", err);
+    cachedAdminAuth = null;
+  }
+  return cachedAdminAuth;
+}
 
 function getTrialHmacSecret(): string {
   const explicit = process.env.SESSION_SECRET?.trim();
   if (explicit) return explicit;
-  const seed = `${process.env.GEMINI_API_KEY?.trim() || "voxa"}|${firebaseProjectId || "default"}|voxa-trial-cookie`;
+  const projectId = loadFirebaseProjectId() || "default";
+  const seed = `${process.env.GEMINI_API_KEY?.trim() || "voxa"}|${projectId}|voxa-trial-cookie`;
   return crypto.createHash("sha256").update(seed).digest("hex");
 }
-
-const TRIAL_HMAC_SECRET = getTrialHmacSecret();
 
 interface GuestTrialState {
   activeRunId: string | null;
@@ -158,9 +183,10 @@ function parseCookies(header: string | undefined): Record<string, string> {
 }
 
 function signTrialState(state: GuestTrialState): string {
+  const secret = getTrialHmacSecret();
   const payload = Buffer.from(JSON.stringify(state)).toString("base64url");
   const sig = crypto
-    .createHmac("sha256", TRIAL_HMAC_SECRET)
+    .createHmac("sha256", secret)
     .update(payload)
     .digest("base64url");
   return `${payload}.${sig}`;
@@ -183,8 +209,9 @@ function verifyTrialCookie(req: NodeLikeRequest): GuestTrialState {
     if (dotIdx <= 0) return defaultState;
     const payload = raw.slice(0, dotIdx);
     const sig = raw.slice(dotIdx + 1);
+    const secret = getTrialHmacSecret();
     const expectedSig = crypto
-      .createHmac("sha256", TRIAL_HMAC_SECRET)
+      .createHmac("sha256", secret)
       .update(payload)
       .digest("base64url");
 
@@ -233,6 +260,7 @@ interface VerifiedUser {
 }
 
 async function verifyBearerUser(req: NodeLikeRequest): Promise<VerifiedUser | null> {
+  const adminAuth = getAdminAuth();
   if (!adminAuth) return null;
   const rawAuth = req.headers.authorization;
   const authHeader = Array.isArray(rawAuth) ? rawAuth[0] : rawAuth;
@@ -257,30 +285,38 @@ function getApiKey(): string | undefined {
   return key;
 }
 
-const apiKey = getApiKey();
+let cachedClientsKey: string | undefined;
+let cachedAi: GoogleGenAI | null = null;
+let cachedTtsAi: GoogleGenAI | null = null;
 
-const ai = apiKey
-  ? new GoogleGenAI({
-      apiKey,
-      httpOptions: {
-        headers: {
-          "User-Agent": "aistudio-build",
-        },
+function getGeminiClients(): { ai: GoogleGenAI | null; ttsAi: GoogleGenAI | null } {
+  const key = getApiKey();
+  if (!key) {
+    return { ai: null, ttsAi: null };
+  }
+  if (cachedClientsKey === key && cachedAi && cachedTtsAi) {
+    return { ai: cachedAi, ttsAi: cachedTtsAi };
+  }
+  cachedClientsKey = key;
+  cachedAi = new GoogleGenAI({
+    apiKey: key,
+    httpOptions: {
+      headers: {
+        "User-Agent": "aistudio-build",
       },
-    })
-  : null;
-
-const ttsAi = apiKey
-  ? new GoogleGenAI({
-      apiKey,
-      apiVersion: "v1beta",
-      httpOptions: {
-        headers: {
-          "User-Agent": "aistudio-build",
-        },
+    },
+  });
+  cachedTtsAi = new GoogleGenAI({
+    apiKey: key,
+    apiVersion: "v1beta",
+    httpOptions: {
+      headers: {
+        "User-Agent": "aistudio-build",
       },
-    })
-  : null;
+    },
+  });
+  return { ai: cachedAi, ttsAi: cachedTtsAi };
+}
 
 function parseRetryAfterMs(err: unknown): number {
   const raw = err instanceof Error ? err.message : String(err ?? "");
@@ -373,12 +409,6 @@ const sampleTtsCache = new Map<string, { audioBase64: string; mimeType: string }
 const MAX_SAMPLE_CACHE_ENTRIES = 160;
 const DISK_SAMPLE_CACHE_DIR = "/tmp/voxa-sample-cache";
 
-try {
-  fs.mkdirSync(DISK_SAMPLE_CACHE_DIR, { recursive: true });
-} catch {
-  // Ignore if /tmp is read-only
-}
-
 function getCachedSample(cacheKey: string): { audioBase64: string; mimeType: string } | null {
   if (!cacheKey) return null;
   const mem = sampleTtsCache.get(cacheKey);
@@ -414,6 +444,9 @@ function setCachedSample(cacheKey: string, payload: { audioBase64: string; mimeT
   }
   sampleTtsCache.set(cacheKey, payload);
   try {
+    if (!fs.existsSync(DISK_SAMPLE_CACHE_DIR)) {
+      fs.mkdirSync(DISK_SAMPLE_CACHE_DIR, { recursive: true });
+    }
     const hash = crypto.createHash("sha256").update(cacheKey).digest("hex").slice(0, 24);
     const filePath = path.join(DISK_SAMPLE_CACHE_DIR, `${hash}.json`);
     fs.writeFileSync(filePath, JSON.stringify(payload), "utf8");
@@ -423,13 +456,13 @@ function setCachedSample(cacheKey: string, payload: { audioBase64: string; mimeT
 }
 
 async function callSingleTtsModel(params: {
+  ttsAi: GoogleGenAI;
   model: string;
   text: string;
   voiceName: string;
   style: string;
 }) {
-  if (!ttsAi) throw new Error("NO_API_KEY");
-  const { model, text, voiceName, style } = params;
+  const { ttsAi, model, text, voiceName, style } = params;
 
   const invoke = async (useStyleMetadata: boolean) => {
     const response = await ttsAi.models.generateContent({
@@ -539,6 +572,7 @@ export async function handleTts(
     return;
   }
 
+  const { ttsAi } = getGeminiClients();
   if (!ttsAi) {
     sendJson(res, 503, {
       error: "NO_API_KEY",
@@ -672,6 +706,7 @@ export async function handleTts(
       if (clientAborted) return;
       try {
         const attempt = await callSingleTtsModel({
+          ttsAi,
           model,
           text,
           voiceName: cleanVoice,
@@ -780,6 +815,7 @@ export async function handleStt(
     return;
   }
 
+  const { ai } = getGeminiClients();
   if (!ai) {
     sendJson(res, 503, {
       error: "NO_API_KEY",
